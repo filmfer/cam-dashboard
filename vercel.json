@@ -3,7 +3,7 @@
   "functions": {
     "api/index.py": {
       "maxDuration": 30,
-      "includeFiles": "{public_cameras.py,static/**}"
+      "includeFiles": "{public_cameras.py,public_catalog_engine.py,static/**}"
     }
   },
   "headers": [

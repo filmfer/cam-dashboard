@@ -39,6 +39,13 @@ VALID_STREAM_TYPES: tuple[str, ...] = (
     "demo",
     "snapshot",
 )
+VALID_FEED_CATEGORIES: tuple[str, ...] = (
+    "live_on",
+    "live_intermittent",
+    "static_refresh",
+    "offline_disabled",
+)
+_UNSET = object()
 VALID_MOBILE_DEVICE_TYPES: tuple[str, ...] = (
     "phone",
     "tablet",
@@ -162,6 +169,36 @@ def detect_stream_type(
     if "snapshot" in protos or "http-snapshot" in protos:
         return "snapshot"
     return "snapshot"
+
+
+def infer_feed_category(
+    stream_type: str = "",
+    explicit: str | None = None,
+    *,
+    transmitting: bool = True,
+    disabled: bool = False,
+    intermittent: bool = False,
+    consecutive_failures: int = 0,
+) -> str:
+    """Return canonical feed_category: live_on | live_intermittent | static_refresh | offline_disabled."""
+    if disabled or not transmitting:
+        return "offline_disabled"
+
+    exp = str(explicit or "").strip().lower()
+    st = str(stream_type or "").strip().lower()
+
+    if exp in ("live_on", "live_intermittent", "static_refresh"):
+        if exp == "live_on" and (intermittent or consecutive_failures > 0):
+            return "live_intermittent"
+        return exp
+
+    if st == "snapshot":
+        return "static_refresh"
+    if st == "video" or intermittent or consecutive_failures > 0:
+        return "live_intermittent"
+    if st in LIVE_VIDEO_STREAM_TYPES:
+        return "live_on"
+    return "static_refresh"
 
 
 
@@ -456,20 +493,63 @@ def sanitize_camera(record: dict[str, Any], runtime: dict[str, Any] | None = Non
             explicit_type=record.get("stream_type"),
         )
 
+    disabled_reason_raw = runtime["disabled_reason"] if "disabled_reason" in runtime else record.get("disabled_reason")
+    disabled_reason: str | None = str(disabled_reason_raw).strip() if disabled_reason_raw else None
+
+    try:
+        consecutive_failures = max(
+            0,
+            int(
+                runtime["consecutive_failures"]
+                if "consecutive_failures" in runtime and runtime["consecutive_failures"] is not None
+                else record.get("consecutive_failures", 0) or 0
+            ),
+        )
+    except (TypeError, ValueError):
+        consecutive_failures = 0
+
     state = runtime.get("state")
     if not state:
         if requires_permission and not permission_granted:
             state = "permission_required"
         elif enabled:
             state = "connecting"
+        elif disabled_reason:
+            state = "disabled"
         elif requires_auth and not has_credentials:
             state = "auth_required"
         else:
             state = "off"
 
+    if "transmitting" in runtime and runtime["transmitting"] is not None:
+        transmitting = bool(runtime["transmitting"])
+    elif state == "live":
+        transmitting = True
+    elif state == "disabled" or disabled_reason is not None:
+        transmitting = False
+    else:
+        transmitting = bool(record.get("transmitting", True))
+
+    runtime_feed_cat = str(runtime.get("feed_category") or "").strip().lower()
+    if state == "disabled" or not transmitting:
+        feed_category = "offline_disabled"
+    elif runtime_feed_cat in VALID_FEED_CATEGORIES:
+        feed_category = runtime_feed_cat
+    else:
+        feed_category = infer_feed_category(
+            stream_type=stream_type,
+            explicit=record.get("feed_category"),
+            transmitting=transmitting,
+            disabled=(state == "disabled" or disabled_reason is not None),
+            intermittent=bool(record.get("intermittent", False)),
+            consecutive_failures=consecutive_failures,
+        )
+
     error_val = runtime.get("error")
     if error_val:
         error_val = redact_secrets(str(error_val), [password] if password else ())
+    elif state == "disabled" and disabled_reason == "not_transmitting":
+        error_val = "Auto-disabled: camera is not transmitting"
     else:
         error_val = None
 
@@ -498,6 +578,10 @@ def sanitize_camera(record: dict[str, Any], runtime: dict[str, Any] | None = Non
         "stream_url": stream_url,
         "snapshot_url": snapshot_url,
         "stream_type": stream_type,
+        "feed_category": feed_category,
+        "transmitting": transmitting,
+        "disabled_reason": disabled_reason,
+        "consecutive_failures": consecutive_failures,
         "error": error_val,
     }
 
@@ -554,6 +638,7 @@ class CameraStorage:
                                 protocols=rec.get("protocols"),
                                 explicit_type=rec.get("stream_type"),
                             )
+                            self._normalize_health_fields(rec)
                             self._cameras[str(rec["id"])] = rec
                 elif isinstance(cameras_data, list):
                     for rec in cameras_data:
@@ -569,6 +654,7 @@ class CameraStorage:
                                 protocols=rec.get("protocols"),
                                 explicit_type=rec.get("stream_type"),
                             )
+                            self._normalize_health_fields(rec)
                             self._cameras[str(rec["id"])] = rec
 
                 mobile_data = payload.get("mobile_devices", [])
@@ -616,6 +702,36 @@ class CameraStorage:
                     rec["password"] = p
         rec["rtsp_urls"] = _clean_url_list(rec.get("rtsp_urls"))
         rec["snapshot_urls"] = _clean_url_list(rec.get("snapshot_urls"))
+
+    @staticmethod
+    def _normalize_health_fields(rec: dict[str, Any]) -> None:
+        """Ensure feed_category, transmitting, disabled_reason, and consecutive_failures are well-typed."""
+        raw_reason = rec.get("disabled_reason")
+        disabled_reason = str(raw_reason).strip() if raw_reason else None
+        rec["disabled_reason"] = disabled_reason
+
+        try:
+            failures = max(0, int(rec.get("consecutive_failures", 0) or 0))
+        except (TypeError, ValueError):
+            failures = 0
+        rec["consecutive_failures"] = failures
+
+        if "transmitting" in rec and rec["transmitting"] is not None:
+            transmitting = bool(rec["transmitting"])
+        else:
+            transmitting = disabled_reason is None
+        if disabled_reason is not None:
+            transmitting = False
+        rec["transmitting"] = transmitting
+
+        rec["feed_category"] = infer_feed_category(
+            stream_type=rec.get("stream_type") or "",
+            explicit=rec.get("feed_category"),
+            transmitting=transmitting,
+            disabled=(disabled_reason is not None),
+            intermittent=bool(rec.get("intermittent", False)),
+            consecutive_failures=failures,
+        )
 
     def _save_locked(self) -> None:
         self._ensure_secure_dir_locked()
@@ -764,6 +880,7 @@ class CameraStorage:
                             snapshot_url=existing.get("snapshot_url") or "",
                             protocols=existing.get("protocols"),
                         )
+                    self._normalize_health_fields(existing)
                 else:
                     default_stream = rtsp_urls[0] if rtsp_urls else (snapshot_urls[0] if snapshot_urls else "")
                     default_snap = snapshot_urls[0] if snapshot_urls else ""
@@ -772,6 +889,12 @@ class CameraStorage:
                         snapshot_url=default_snap,
                         protocols=protocols,
                         explicit_type=item.get("stream_type"),
+                    )
+                    default_feed_category = infer_feed_category(
+                        stream_type=default_stream_type,
+                        explicit=item.get("feed_category"),
+                        transmitting=True,
+                        disabled=False,
                     )
                     self._cameras[cam_id] = {
                         "id": cam_id,
@@ -798,6 +921,10 @@ class CameraStorage:
                         "stream_url": default_stream,
                         "snapshot_url": default_snap,
                         "stream_type": default_stream_type,
+                        "feed_category": default_feed_category,
+                        "transmitting": True,
+                        "disabled_reason": None,
+                        "consecutive_failures": 0,
                     }
 
             self._last_scan = ts
@@ -915,6 +1042,25 @@ class CameraStorage:
             and (not requires_permission or permission_granted)
         )
 
+        raw_disabled_reason = payload.get("disabled_reason")
+        disabled_reason = str(raw_disabled_reason).strip() if raw_disabled_reason else None
+        try:
+            consecutive_failures = max(0, int(payload.get("consecutive_failures", 0) or 0))
+        except (TypeError, ValueError):
+            consecutive_failures = 0
+        transmitting = bool(payload.get("transmitting", disabled_reason is None))
+        if disabled_reason is not None:
+            transmitting = False
+            enabled = False
+        feed_category = infer_feed_category(
+            stream_type=stream_type,
+            explicit=payload.get("feed_category"),
+            transmitting=transmitting,
+            disabled=(disabled_reason is not None),
+            intermittent=bool(payload.get("intermittent", False)),
+            consecutive_failures=consecutive_failures,
+        )
+
         with self._lock:
             cam_id = make_camera_id(
                 ip=ip,
@@ -949,6 +1095,10 @@ class CameraStorage:
                 "stream_url": clean_stream,
                 "snapshot_url": clean_snapshot,
                 "stream_type": stream_type,
+                "feed_category": feed_category,
+                "transmitting": transmitting,
+                "disabled_reason": disabled_reason,
+                "consecutive_failures": consecutive_failures,
             }
             self._cameras[cam_id] = record
             self._save_locked()
@@ -1026,12 +1176,74 @@ class CameraStorage:
             self._save_locked()
             return copy.deepcopy(rec)
 
-    def set_enabled(self, cam_id: str, enabled: bool) -> dict[str, Any] | None:
+    def set_enabled(
+        self,
+        cam_id: str,
+        enabled: bool,
+        *,
+        clear_disabled_reason: bool = False,
+    ) -> dict[str, Any] | None:
         with self._lock:
             rec = self._cameras.get(cam_id)
             if rec is None:
                 return None
             rec["enabled"] = bool(enabled)
+            if enabled or clear_disabled_reason:
+                rec["disabled_reason"] = None
+                rec["consecutive_failures"] = 0
+                rec["transmitting"] = True
+                if rec.get("feed_category") == "offline_disabled" or not rec.get("feed_category"):
+                    rec["feed_category"] = infer_feed_category(
+                        stream_type=rec.get("stream_type") or "",
+                        transmitting=True,
+                        disabled=False,
+                    )
+            self._save_locked()
+            return copy.deepcopy(rec)
+
+    def mark_auto_disabled(
+        self,
+        cam_id: str,
+        reason: str = "not_transmitting",
+        consecutive_failures: int = 3,
+    ) -> dict[str, Any] | None:
+        """Persist auto-disabled state for a non-transmitting camera."""
+        return self.set_health_state(
+            cam_id,
+            enabled=False,
+            transmitting=False,
+            disabled_reason=reason,
+            consecutive_failures=consecutive_failures,
+            feed_category="offline_disabled",
+        )
+
+    def set_health_state(
+        self,
+        cam_id: str,
+        *,
+        transmitting: bool | None = None,
+        disabled_reason: Any = _UNSET,
+        consecutive_failures: int | None = None,
+        feed_category: str | None = None,
+        enabled: bool | None = None,
+    ) -> dict[str, Any] | None:
+        """Update persisted health/transmission fields for a camera."""
+        with self._lock:
+            rec = self._cameras.get(cam_id)
+            if rec is None:
+                return None
+            if enabled is not None:
+                rec["enabled"] = bool(enabled)
+            if transmitting is not None:
+                rec["transmitting"] = bool(transmitting)
+            if disabled_reason is not _UNSET:
+                rec["disabled_reason"] = str(disabled_reason).strip() if disabled_reason else None
+            if consecutive_failures is not None:
+                rec["consecutive_failures"] = max(0, int(consecutive_failures))
+            if feed_category is not None and feed_category in VALID_FEED_CATEGORIES:
+                rec["feed_category"] = feed_category
+            else:
+                self._normalize_health_fields(rec)
             self._save_locked()
             return copy.deepcopy(rec)
 

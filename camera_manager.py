@@ -31,11 +31,14 @@ from storage import (
     CameraStorage,
     VALID_STREAM_TYPES,
     detect_stream_type,
+    infer_feed_category,
     inject_url_credentials,
     redact_secrets,
     sanitize_camera,
     strip_url_credentials,
 )
+
+MAX_CONSECUTIVE_FAILURES = 3
 
 
 class AuthRequiredError(Exception):
@@ -383,18 +386,33 @@ def _is_video_url(url: str) -> bool:
 class CameraWorker:
     """Runs a dedicated background reader/transcoder thread for one camera."""
 
+    MAX_CONSECUTIVE_FAILURES: int = MAX_CONSECUTIVE_FAILURES
+    RETRY_BACKOFF_INITIAL: float = 2.0
+
     def __init__(
         self,
         cam_record: dict[str, Any],
         ffmpeg_path: str | None,
         on_auth_failure: Any,
         on_permission_failure: Any = None,
+        on_non_transmitting: Any = None,
+        max_consecutive_failures: int | None = None,
+        retry_backoff_initial: float | None = None,
     ) -> None:
         self.cam_id = str(cam_record["id"])
         self._record = dict(cam_record)
         self._ffmpeg_path = ffmpeg_path
         self._on_auth_failure = on_auth_failure
         self._on_permission_failure = on_permission_failure
+        self._on_non_transmitting = on_non_transmitting
+        self.max_consecutive_failures = max(
+            1,
+            int(max_consecutive_failures if max_consecutive_failures is not None else self.MAX_CONSECUTIVE_FAILURES),
+        )
+        self._retry_backoff_initial = max(
+            0.01,
+            float(retry_backoff_initial if retry_backoff_initial is not None else self.RETRY_BACKOFF_INITIAL),
+        )
 
         self._stop_event = threading.Event()
         self._cond = threading.Condition()
@@ -408,6 +426,16 @@ class CameraWorker:
             snapshot_url=self._record.get("snapshot_url") or "",
             protocols=self._record.get("protocols"),
             explicit_type=self._record.get("stream_type"),
+        )
+        self.consecutive_failures: int = 0
+        self.transmitting: bool = True
+        self.disabled_reason: str | None = None
+        self._had_failure: bool = False
+        self.feed_category: str = infer_feed_category(
+            stream_type=self.stream_type,
+            explicit=self._record.get("feed_category"),
+            transmitting=True,
+            disabled=False,
         )
         self.latest_frame: bytes | None = None
         self.latest_frame_time: float = 0.0
@@ -468,6 +496,16 @@ class CameraWorker:
             self.latest_frame = frame
             self.latest_frame_time = time.monotonic()
             self.frame_seq += 1
+            self.consecutive_failures = 0
+            self.transmitting = True
+            self.disabled_reason = None
+            self.feed_category = infer_feed_category(
+                stream_type=self.stream_type,
+                explicit=None if self.feed_category == "offline_disabled" else self.feed_category,
+                transmitting=True,
+                disabled=False,
+                intermittent=self._had_failure,
+            )
             if self.state != "live" or self.error is not None:
                 self.state = "live"
                 self.error = None
@@ -479,6 +517,15 @@ class CameraWorker:
             return
         with self._cond:
             self.stream_type = norm
+            if self.transmitting and self.disabled_reason is None:
+                self.feed_category = infer_feed_category(
+                    stream_type=norm,
+                    explicit=None if self.feed_category == "offline_disabled" else self.feed_category,
+                    transmitting=True,
+                    disabled=False,
+                    intermittent=self._had_failure,
+                    consecutive_failures=self.consecutive_failures,
+                )
 
     def get_runtime(self) -> dict[str, Any]:
         with self._cond:
@@ -487,6 +534,10 @@ class CameraWorker:
                 "error": self.error,
                 "has_frame": self.latest_frame is not None,
                 "stream_type": self.stream_type,
+                "feed_category": self.feed_category,
+                "transmitting": self.transmitting,
+                "disabled_reason": self.disabled_reason,
+                "consecutive_failures": self.consecutive_failures,
             }
 
     def wait_for_frame(self, last_seq: int, timeout: float = 10.0) -> tuple[bytes | None, int]:
@@ -505,7 +556,7 @@ class CameraWorker:
         with self._cond:
             if self.latest_frame is not None:
                 return self.latest_frame
-            if self._stop_event.is_set() or self.state in ("auth_required", "permission_required", "off"):
+            if self._stop_event.is_set() or self.state in ("auth_required", "permission_required", "off", "disabled"):
                 return None
         frame, _ = self.wait_for_frame(0, timeout=wait_timeout)
         return frame
@@ -527,6 +578,50 @@ class CameraWorker:
             except Exception:
                 pass
 
+    def _record_stream_failure(self) -> bool:
+        """Increment consecutive failure counter; auto-disable when threshold is reached.
+
+        Returns True if the camera has been auto-disabled (or already stopped).
+        """
+        with self._cond:
+            if self._stop_event.is_set() or self.state in ("auth_required", "permission_required", "disabled", "off"):
+                return True
+            self.consecutive_failures += 1
+            self._had_failure = True
+            if self.feed_category == "live_on":
+                self.feed_category = "live_intermittent"
+            failures = self.consecutive_failures
+            reached = failures >= self.max_consecutive_failures
+        if reached:
+            self._handle_non_transmitting_disable(
+                "Auto-disabled: camera is not transmitting",
+                failures=failures,
+            )
+            return True
+        return False
+
+    def _handle_non_transmitting_disable(
+        self,
+        message: str = "Auto-disabled: camera is not transmitting",
+        failures: int | None = None,
+    ) -> None:
+        with self._cond:
+            if failures is not None:
+                self.consecutive_failures = failures
+            self.transmitting = False
+            self.disabled_reason = "not_transmitting"
+            self.feed_category = "offline_disabled"
+            self.state = "disabled"
+            self.error = message
+            self._cond.notify_all()
+        self._stop_event.set()
+        self._terminate_proc()
+        if self._on_non_transmitting is not None:
+            try:
+                self._on_non_transmitting(self.cam_id, message, self.consecutive_failures)
+            except Exception:
+                pass
+
     def _run(self) -> None:
         stream_url, _, _ = strip_url_credentials(self._record.get("stream_url") or "")
         snapshot_url, _, _ = strip_url_credentials(self._record.get("snapshot_url") or "")
@@ -539,9 +634,10 @@ class CameraWorker:
             self._set_status("error", "No stream URL or snapshot URL configured for this camera.")
             return
 
-        backoff = 2.0
+        backoff = self._retry_backoff_initial
         while not self._stop_event.is_set():
             frames_before = self.frame_seq
+            failures_before = self.consecutive_failures
             lower_stream = stream_url.lower()
             is_http_stream = lower_stream.startswith(("http://", "https://"))
 
@@ -606,8 +702,22 @@ class CameraWorker:
             if not should_retry or self._stop_event.is_set():
                 break
 
+            if self.state in ("auth_required", "permission_required", "disabled", "off"):
+                break
+
             if self.frame_seq > frames_before:
-                backoff = 1.5
+                backoff = min(self._retry_backoff_initial, 1.5)
+            else:
+                if self.consecutive_failures == failures_before:
+                    if self._record_stream_failure():
+                        break
+                elif self.consecutive_failures >= self.max_consecutive_failures:
+                    self._handle_non_transmitting_disable(
+                        "Auto-disabled: camera is not transmitting",
+                        failures=self.consecutive_failures,
+                    )
+                    break
+
             # Wait with backoff before retrying
             self._stop_event.wait(timeout=backoff)
             backoff = min(backoff * 1.5, 10.0)
@@ -1047,14 +1157,16 @@ class CameraWorker:
                 continue
 
             consecutive_errors += 1
+            if combined_err:
+                self._set_status("error", f"Video stream error: {err_lines[-1][:220]}")
+            else:
+                self._set_status("error", "Live video clip returned no frames.")
+            if self._record_stream_failure():
+                return False
             if consecutive_errors >= 2 or self.latest_frame is None:
-                if combined_err:
-                    self._set_status("error", f"Video stream error: {err_lines[-1][:220]}")
-                else:
-                    self._set_status("error", "Live video clip returned no frames.")
                 return True
 
-            self._stop_event.wait(timeout=1.0)
+            self._stop_event.wait(timeout=min(1.0, self._retry_backoff_initial))
 
         return False
 
@@ -1188,7 +1300,7 @@ class CameraWorker:
                 "error",
                 f"URL returned '{ct_display}' instead of an MJPEG/HLS/MP4/JPEG feed. Choose a valid stream URL.",
             )
-            return False
+            return True
         except Exception as exc:
             if not self._stop_event.is_set():
                 self._set_status("error", f"Stream read error: {exc}")
@@ -1203,19 +1315,21 @@ class CameraWorker:
         """Poll an HTTP/HTTPS JPEG snapshot URL and publish frames as an MJPEG stream."""
         self._set_stream_type("snapshot")
         poll_interval = 1.5 if self._record.get("is_public") else 0.5
-        consecutive_errors = 0
+        error_wait = min(poll_interval, max(0.02, self._retry_backoff_initial))
         while not self._stop_event.is_set():
             opener = _build_http_opener(clean_url, username, password)
             try:
                 with opener.open(urllib.request.Request(clean_url), timeout=6.0) as resp:
                     data = resp.read(8 * 1024 * 1024)
                     if data.startswith(b"\xff\xd8"):
-                        consecutive_errors = 0
                         self._publish_frame(data)
                     else:
                         ct = (resp.headers.get("Content-Type") or "unknown").lower()
                         self._set_status("error", f"Snapshot endpoint did not return JPEG ({ct}).")
-                        return False
+                        if self._record_stream_failure():
+                            return False
+                        self._stop_event.wait(timeout=error_wait)
+                        continue
             except urllib.error.HTTPError as exc:
                 code, reason = exc.code, exc.reason
                 exc.close()
@@ -1224,15 +1338,17 @@ class CameraWorker:
                         f"Authentication failed (HTTP {code}). Check admin username and password."
                     )
                     return False
-                consecutive_errors += 1
                 self._set_status("error", f"Snapshot HTTP {code}: {reason}")
-                if consecutive_errors >= 3:
-                    return True
+                if self._record_stream_failure():
+                    return False
+                self._stop_event.wait(timeout=error_wait)
+                continue
             except Exception as exc:
-                consecutive_errors += 1
                 self._set_status("error", f"Snapshot fetch failed: {exc}")
-                if consecutive_errors >= 3:
-                    return True
+                if self._record_stream_failure():
+                    return False
+                self._stop_event.wait(timeout=error_wait)
+                continue
 
             self._stop_event.wait(timeout=poll_interval)
         return False
@@ -1257,6 +1373,9 @@ class CameraManager:
         """Start workers for any cameras persisted as enabled=True (if permission & credentials allow)."""
         for rec in self.storage.list_cameras():
             if rec.get("enabled"):
+                if rec.get("disabled_reason"):
+                    self.storage.set_enabled(rec["id"], False)
+                    continue
                 if rec.get("requires_permission") and not rec.get("permission_granted"):
                     self.storage.set_enabled(rec["id"], False)
                     continue
@@ -1272,6 +1391,7 @@ class CameraManager:
         self.storage.set_requires_auth(cam_id, True)
         self.storage.set_enabled(cam_id, False)
         with self._lock:
+            self._workers.pop(cam_id, None)
             self._sticky_state[cam_id] = {
                 "state": "auth_required",
                 "error": message,
@@ -1285,6 +1405,28 @@ class CameraManager:
             self._sticky_state[cam_id] = {
                 "state": "permission_required",
                 "error": message,
+            }
+
+    def _on_worker_non_transmitting(
+        self,
+        cam_id: str,
+        message: str = "Auto-disabled: camera is not transmitting",
+        failures: int = MAX_CONSECUTIVE_FAILURES,
+    ) -> None:
+        self.storage.mark_auto_disabled(
+            cam_id,
+            reason="not_transmitting",
+            consecutive_failures=failures,
+        )
+        with self._lock:
+            self._workers.pop(cam_id, None)
+            self._sticky_state[cam_id] = {
+                "state": "disabled",
+                "error": message,
+                "transmitting": False,
+                "disabled_reason": "not_transmitting",
+                "consecutive_failures": failures,
+                "feed_category": "offline_disabled",
             }
 
     def get_sanitized_camera(self, cam_id: str) -> dict[str, Any] | None:
@@ -1312,6 +1454,17 @@ class CameraManager:
             runtime = worker.get_runtime()
         elif sticky is not None:
             runtime = dict(sticky)
+        elif not rec.get("enabled") and rec.get("disabled_reason"):
+            runtime = {
+                "state": "disabled",
+                "error": "Auto-disabled: camera is not transmitting"
+                if rec.get("disabled_reason") == "not_transmitting"
+                else f"Disabled: {rec.get('disabled_reason')}",
+                "transmitting": False,
+                "disabled_reason": rec.get("disabled_reason"),
+                "consecutive_failures": int(rec.get("consecutive_failures", 0) or 0),
+                "feed_category": "offline_disabled",
+            }
         else:
             if rec.get("requires_auth") and not rec.get("password"):
                 runtime = {"state": "auth_required", "error": None}
@@ -1378,7 +1531,7 @@ class CameraManager:
         if old_worker is not None:
             old_worker.stop()
 
-        rec = self.storage.set_enabled(cam_id, True)
+        rec = self.storage.set_enabled(cam_id, True, clear_disabled_reason=True)
         if rec is None:
             raise CameraNotFoundError(cam_id)
 
@@ -1387,6 +1540,7 @@ class CameraManager:
             ffmpeg_path=self.ffmpeg_path,
             on_auth_failure=self._on_worker_auth_failure,
             on_permission_failure=self._on_worker_permission_failure,
+            on_non_transmitting=self._on_worker_non_transmitting,
         )
         with self._lock:
             self._workers[cam_id] = worker
@@ -1411,7 +1565,7 @@ class CameraManager:
         if worker is not None:
             worker.stop()
 
-        rec = self.storage.set_enabled(cam_id, False)
+        rec = self.storage.set_enabled(cam_id, False, clear_disabled_reason=True)
         if rec is None:
             raise CameraNotFoundError(cam_id)
         return self._format_camera(rec)
@@ -1448,7 +1602,7 @@ class CameraManager:
             frame, new_seq = worker.wait_for_frame(last_seq, timeout=timeout)
             if frame is None:
                 # Re-check whether worker is still active
-                if worker.get_runtime()["state"] in ("off", "auth_required", "permission_required"):
+                if worker.get_runtime()["state"] in ("off", "auth_required", "permission_required", "disabled"):
                     break
                 continue
             last_seq = new_seq

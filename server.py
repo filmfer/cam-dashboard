@@ -36,7 +36,14 @@ from camera_manager import (
     CameraNotFoundError,
     PermissionRequiredError,
 )
-from storage import CameraStorage, detect_stream_type, redact_secrets, utc_now_iso
+from storage import (
+    CameraStorage,
+    VALID_FEED_CATEGORIES,
+    detect_stream_type,
+    infer_feed_category,
+    redact_secrets,
+    utc_now_iso,
+)
 
 MAX_JSON_BODY_BYTES = 1024 * 1024  # 1 MiB
 
@@ -83,39 +90,149 @@ def _default_discover_network(
 _PUBLIC_LIVE_VIDEO_TYPES = ("hls", "mjpeg", "video")
 
 
+def _create_default_catalog_engine(data_dir: Path) -> Any:
+    """Create a PublicCatalogEngine backed by `data_dir/public_catalog.json` if available."""
+    try:
+        mod = importlib.import_module("public_catalog_engine")
+        engine_cls = getattr(mod, "PublicCatalogEngine", None)
+        if engine_cls is not None:
+            return engine_cls(data_dir=data_dir)
+    except Exception:
+        pass
+    return None
+
+
+def _get_engine_extra_cameras(catalog_engine: Any) -> list[dict[str, Any]] | None:
+    if catalog_engine is None:
+        return None
+    getter = getattr(catalog_engine, "get_merged_cameras", None) or getattr(
+        catalog_engine, "list_catalog_cameras", None
+    )
+    if callable(getter):
+        try:
+            cams = getter()
+            if isinstance(cams, list):
+                return cams
+        except Exception:
+            pass
+    return None
+
+
+def _compute_feed_category_counts(cameras: list[dict[str, Any]]) -> dict[str, int]:
+    counts = {
+        "live_on": 0,
+        "live_intermittent": 0,
+        "static_refresh": 0,
+        "offline_disabled": 0,
+    }
+    for cam in cameras:
+        if not isinstance(cam, dict):
+            continue
+        cat = str(cam.get("feed_category") or "").strip().lower()
+        if cat not in counts:
+            cat = infer_feed_category(
+                stream_type=str(cam.get("stream_type") or ""),
+                transmitting=bool(cam.get("transmitting", not cam.get("disabled", False))),
+                disabled=bool(cam.get("disabled", False)),
+                intermittent=bool(cam.get("intermittent", False)),
+                consecutive_failures=int(cam.get("consecutive_failures", 0) or 0),
+            )
+        counts[cat] += 1
+    return counts
+
+
 def _call_public_search(
     search_fn: Callable[..., dict[str, Any]],
     query: str = "",
     region: str = "",
     limit: int = 60,
     live_only: bool = False,
+    feed_category: str = "",
+    include_disabled: bool = False,
+    extra_cameras: list[dict[str, Any]] | None = None,
+    live_apis: bool | None = None,
 ) -> dict[str, Any]:
-    """Invoke public camera search cleanly across both old and live_only-aware signatures."""
+    """Invoke public camera search cleanly across both legacy and upgraded signatures."""
     effective_live_only = bool(live_only or region.strip().lower() == "live video")
-    accepts_live_only = False
+    norm_cat = str(feed_category or "").strip().lower()
+    if norm_cat not in VALID_FEED_CATEGORIES:
+        norm_cat = ""
+    effective_include_disabled = bool(include_disabled or norm_cat == "offline_disabled")
+
+    params: set[str] = set()
+    has_var_kw = False
     try:
         sig = inspect.signature(search_fn)
-        accepts_live_only = "live_only" in sig.parameters or any(
-            param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
-        )
+        params = set(sig.parameters.keys())
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
     except (TypeError, ValueError):
-        accepts_live_only = False
+        params = set()
+        has_var_kw = False
 
-    if accepts_live_only:
-        result = dict(search_fn(query=query, region=region, limit=limit, live_only=effective_live_only))
-    else:
-        compat_region = "" if region.strip().lower() == "live video" else region
-        result = dict(search_fn(query=query, region=compat_region, limit=limit))
-        if effective_live_only and isinstance(result.get("cameras"), list):
-            all_cams = list(result["cameras"])
-            live_cams = [
-                c for c in all_cams
-                if isinstance(c, dict)
-                and str(c.get("stream_type") or "").strip().lower() in _PUBLIC_LIVE_VIDEO_TYPES
+    def _supports(name: str) -> bool:
+        return has_var_kw or name in params
+
+    kwargs: dict[str, Any] = {
+        "query": query,
+        "region": region if (_supports("live_only") or region.strip().lower() != "live video") else "",
+        "limit": limit,
+    }
+    if _supports("live_only"):
+        kwargs["live_only"] = effective_live_only
+    if _supports("feed_category"):
+        kwargs["feed_category"] = norm_cat
+    if _supports("include_disabled"):
+        kwargs["include_disabled"] = effective_include_disabled
+    if _supports("extra_cameras") and extra_cameras is not None:
+        kwargs["extra_cameras"] = extra_cameras
+    if _supports("live_apis") and live_apis is not None:
+        kwargs["live_apis"] = live_apis
+
+    result = dict(search_fn(**kwargs))
+
+    if isinstance(result.get("cameras"), list):
+        cams_list = [dict(c) for c in result["cameras"] if isinstance(c, dict)]
+        # Ensure feed_category / transmitting / disabled fields exist on every item
+        for c in cams_list:
+            disabled_flag = bool(c.get("disabled", False) or c.get("transmitting") is False)
+            c.setdefault("disabled", disabled_flag)
+            c.setdefault("transmitting", not disabled_flag)
+            if not c.get("feed_category") or c.get("feed_category") not in VALID_FEED_CATEGORIES:
+                c["feed_category"] = infer_feed_category(
+                    stream_type=str(c.get("stream_type") or ""),
+                    transmitting=bool(c["transmitting"]),
+                    disabled=bool(c["disabled"]),
+                    intermittent=bool(c.get("intermittent", False)),
+                    consecutive_failures=int(c.get("consecutive_failures", 0) or 0),
+                )
+
+        if "feed_category_counts" not in result:
+            result["feed_category_counts"] = _compute_feed_category_counts(cams_list)
+
+        filtered = cams_list
+        if not _supports("live_only") and effective_live_only:
+            filtered = [
+                c
+                for c in filtered
+                if str(c.get("stream_type") or "").strip().lower() in _PUBLIC_LIVE_VIDEO_TYPES
             ]
-            result["cameras"] = live_cams
-            if "total" in result:
-                result["total"] = len(live_cams)
+        if not _supports("include_disabled") and not effective_include_disabled:
+            filtered = [c for c in filtered if not c.get("disabled") and c.get("feed_category") != "offline_disabled"]
+        if not _supports("feed_category") and norm_cat:
+            filtered = [c for c in filtered if c.get("feed_category") == norm_cat]
+
+        result["cameras"] = filtered
+        if not _supports("live_only") or not _supports("feed_category") or not _supports("include_disabled"):
+            if len(filtered) != len(cams_list) and "total" in result:
+                result["total"] = len(filtered)
+
+    if "feed_category_counts" not in result:
+        result["feed_category_counts"] = {
+            "live_on": 0,
+            "live_intermittent": 0,
+            "static_refresh": 0,
+            "offline_disabled": 0,
+        }
 
     if "live_video_count" not in result and isinstance(result.get("cameras"), list):
         result["live_video_count"] = sum(
@@ -132,13 +249,27 @@ def _default_search_public_cameras(
     region: str = "",
     limit: int = 60,
     live_only: bool = False,
+    feed_category: str = "",
+    include_disabled: bool = False,
+    extra_cameras: list[dict[str, Any]] | None = None,
+    live_apis: bool | None = None,
 ) -> dict[str, Any]:
     """Dynamically load and call `public_cameras.search_public_cameras`."""
     pub_mod = importlib.import_module("public_cameras")
     search_fn = getattr(pub_mod, "search_public_cameras", None)
     if search_fn is None:
         raise RuntimeError("public_cameras.py does not export search_public_cameras()")
-    return _call_public_search(search_fn, query=query, region=region, limit=limit, live_only=live_only)
+    return _call_public_search(
+        search_fn,
+        query=query,
+        region=region,
+        limit=limit,
+        live_only=live_only,
+        feed_category=feed_category,
+        include_disabled=include_disabled,
+        extra_cameras=extra_cameras,
+        live_apis=live_apis,
+    )
 
 
 class CamDashboardServer(ThreadingHTTPServer):
@@ -155,6 +286,7 @@ class CamDashboardServer(ThreadingHTTPServer):
         static_dir: Path = STATIC_DIR,
         discover_fn: Callable[..., list[dict[str, Any]] | dict[str, Any]] | None = None,
         public_search_fn: Callable[..., dict[str, Any]] | None = None,
+        catalog_engine: Any = None,
         quiet: bool = False,
     ) -> None:
         self.storage = storage
@@ -162,6 +294,11 @@ class CamDashboardServer(ThreadingHTTPServer):
         self.static_dir = Path(static_dir).resolve()
         self.discover_fn = discover_fn or _default_discover_network
         self.public_search_fn = public_search_fn or _default_search_public_cameras
+        self.catalog_engine = (
+            catalog_engine
+            if catalog_engine is not None
+            else _create_default_catalog_engine(storage.data_file.parent)
+        )
         self.quiet = quiet
 
         self._scan_lock = threading.Lock()
@@ -369,6 +506,10 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
             self._handle_public_cameras_search(query)
             return
 
+        if path == "/api/public-cameras/refresh/status":
+            self._handle_public_cameras_refresh_status()
+            return
+
         if path == "/api/mobile-devices":
             mobiles = self.server.storage.list_mobile_devices()
             self._send_json(
@@ -430,6 +571,10 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/public-cameras/add":
             self._handle_add_public_camera()
+            return
+
+        if path == "/api/public-cameras/refresh":
+            self._handle_public_cameras_refresh()
             return
 
         if path == "/api/cameras":
@@ -535,11 +680,22 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
             region = ""
         live_only_raw = (query.get("live_only") or [""])[0].strip().lower()
         live_only = live_only_raw in ("1", "true", "yes", "on") or region.lower() == "live video"
+        feed_category = (query.get("feed_category") or [""])[0].strip().lower()
+        if feed_category not in VALID_FEED_CATEGORIES:
+            feed_category = ""
+        include_disabled_raw = (query.get("include_disabled") or [""])[0].strip().lower()
+        include_disabled = include_disabled_raw in ("1", "true", "yes", "on") or feed_category == "offline_disabled"
+        live_apis_param = (query.get("live_apis") or [""])[0].strip().lower()
+        live_apis: bool | None = None
+        if live_apis_param:
+            live_apis = live_apis_param not in ("0", "false", "no", "off")
         limit_raw = (query.get("limit") or ["60"])[0]
         try:
             limit = max(1, min(200, int(limit_raw)))
         except (TypeError, ValueError):
             limit = 60
+
+        extra_cameras = _get_engine_extra_cameras(self.server.catalog_engine)
 
         try:
             payload = _call_public_search(
@@ -548,6 +704,10 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
                 region=region,
                 limit=limit,
                 live_only=live_only,
+                feed_category=feed_category,
+                include_disabled=include_disabled,
+                extra_cameras=extra_cameras,
+                live_apis=live_apis,
             )
         except ModuleNotFoundError:
             self._send_error_json(
@@ -564,7 +724,84 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if self.server.catalog_engine is not None and callable(getattr(self.server.catalog_engine, "get_status", None)):
+            try:
+                payload["refresh_status"] = self.server.catalog_engine.get_status()
+            except Exception:
+                pass
+
         self._send_json(HTTPStatus.OK, payload)
+
+    def _handle_public_cameras_refresh(self) -> None:
+        engine = self.server.catalog_engine
+        if engine is None:
+            self._send_error_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "catalog_engine_unavailable",
+                "Public catalog discovery engine is not available.",
+            )
+            return
+
+        try:
+            body = self._read_json_body(optional=True)
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "bad_request", str(exc))
+            return
+
+        try:
+            verify_sample = max(1, min(500, int(body.get("verify_sample", 80))))
+        except (TypeError, ValueError):
+            verify_sample = 80
+        discover_apis = bool(body.get("discover_apis", True))
+
+        try:
+            status = engine.start_background_refresh(
+                verify_sample=verify_sample,
+                discover_apis=discover_apis,
+            )
+        except Exception as exc:
+            self._send_error_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                "refresh_failed",
+                f"Failed to start public camera refresh: {exc}",
+            )
+            return
+
+        self._send_json(HTTPStatus.ACCEPTED, dict(status))
+
+    def _handle_public_cameras_refresh_status(self) -> None:
+        engine = self.server.catalog_engine
+        if engine is None:
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "running": False,
+                    "stage": "unavailable",
+                    "started_at": None,
+                    "finished_at": None,
+                    "checked": 0,
+                    "total_to_check": 0,
+                    "added": 0,
+                    "updated": 0,
+                    "disabled": 0,
+                    "pruned_3d": 0,
+                    "catalog_total": 0,
+                    "last_error": None,
+                },
+            )
+            return
+
+        try:
+            status = engine.get_status()
+        except Exception as exc:
+            self._send_error_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                "refresh_status_failed",
+                f"Failed to read refresh status: {exc}",
+            )
+            return
+
+        self._send_json(HTTPStatus.OK, dict(status))
 
     def _handle_add_public_camera(self) -> None:
         try:
@@ -577,20 +814,51 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
         stream_url = str(body.get("stream_url") or "").strip()
         snapshot_url = str(body.get("snapshot_url") or "").strip()
 
-        # Allow callers to pass only {"id": "pub-..."} and resolve from public_cameras catalog
+        # Allow callers to pass only {"id": "pub-..."} and resolve from catalog_engine or public_cameras
         if pub_id and not stream_url and not snapshot_url:
-            try:
-                pub_mod = importlib.import_module("public_cameras")
-                get_pub = getattr(pub_mod, "get_public_camera", None)
-                resolved = get_pub(pub_id) if callable(get_pub) else None
-                if isinstance(resolved, dict):
-                    merged = dict(resolved)
-                    merged.update({k: v for k, v in body.items() if v not in (None, "")})
-                    body = merged
-                    stream_url = str(body.get("stream_url") or "").strip()
-                    snapshot_url = str(body.get("snapshot_url") or "").strip()
-            except Exception:
-                pass
+            resolved: dict[str, Any] | None = None
+            if self.server.catalog_engine is not None and callable(getattr(self.server.catalog_engine, "get_camera", None)):
+                try:
+                    found = self.server.catalog_engine.get_camera(pub_id)
+                    if isinstance(found, dict):
+                        resolved = found
+                except Exception:
+                    pass
+            if resolved is None:
+                try:
+                    pub_mod = importlib.import_module("public_cameras")
+                    get_pub = getattr(pub_mod, "get_public_camera", None)
+                    if callable(get_pub):
+                        extra_cams = _get_engine_extra_cameras(self.server.catalog_engine)
+                        sig = inspect.signature(get_pub)
+                        if "extra_cameras" in sig.parameters and extra_cams is not None:
+                            found = get_pub(pub_id, extra_cameras=extra_cams)
+                        else:
+                            found = get_pub(pub_id)
+                        if isinstance(found, dict):
+                            resolved = found
+                except Exception:
+                    pass
+            if isinstance(resolved, dict):
+                merged = dict(resolved)
+                merged.update({k: v for k, v in body.items() if v not in (None, "")})
+                body = merged
+                stream_url = str(body.get("stream_url") or "").strip()
+                snapshot_url = str(body.get("snapshot_url") or "").strip()
+
+        # Reject adding disabled / offline non-transmitting cameras unless explicitly forced
+        is_marked_disabled = (
+            bool(body.get("disabled", False))
+            or body.get("transmitting") is False
+            or str(body.get("feed_category") or "").strip().lower() == "offline_disabled"
+        )
+        if is_marked_disabled and not bool(body.get("force", False)):
+            self._send_error_json(
+                HTTPStatus.CONFLICT,
+                "camera_disabled",
+                "This public camera is currently offline/disabled (not transmitting). Pass force=true to add anyway.",
+            )
+            return
 
         if not stream_url and not snapshot_url:
             self._send_error_json(
@@ -673,6 +941,15 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
         location_parts = [p for p in (city, country, region) if p]
         model_label = ", ".join(location_parts[:2]) if location_parts else region
 
+        raw_feed_cat = str(body.get("feed_category") or "").strip().lower()
+        feed_category = infer_feed_category(
+            stream_type=stream_type,
+            explicit=raw_feed_cat if raw_feed_cat in VALID_FEED_CATEGORIES else None,
+            transmitting=True,
+            disabled=False,
+            intermittent=bool(body.get("intermittent", False)),
+        )
+
         add_payload = {
             "id": pub_id or None,
             "name": name,
@@ -681,6 +958,8 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
             "stream_url": effective_stream_url,
             "snapshot_url": snapshot_url,
             "stream_type": stream_type,
+            "feed_category": feed_category,
+            "transmitting": True,
             "protocols": protocols,
             "discovery_sources": ["public_catalog"],
             "confidence": "high",
@@ -949,6 +1228,7 @@ def create_server(
     static_dir: Path = STATIC_DIR,
     discover_fn: Callable[..., list[dict[str, Any]] | dict[str, Any]] | None = None,
     public_search_fn: Callable[..., dict[str, Any]] | None = None,
+    catalog_engine: Any = None,
     quiet: bool = False,
     start_enabled: bool = True,
 ) -> CamDashboardServer:
@@ -964,6 +1244,7 @@ def create_server(
         static_dir=static_dir,
         discover_fn=discover_fn,
         public_search_fn=public_search_fn,
+        catalog_engine=catalog_engine,
         quiet=quiet,
     )
 

@@ -19,6 +19,8 @@
     expand: `<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8V4h4M16 8V4h-4M4 12v4h4M16 12v4h-4"/></svg>`,
     trash: `<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6h11M8 6V4.5h4V6M6.5 6l.6 9.5a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9L13.5 6"/></svg>`,
     camOff: `<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="13" height="10" rx="2"/><path d="M16 10.5l5-2.5v8l-5-2.5"/><path d="M3 3l18 18" opacity="0.65"/></svg>`,
+    signalOff: `<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2.2"/><path d="M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.5 5.5a9 9 0 0 0 0 13M18.5 5.5a9 9 0 0 1 0 13" opacity="0.45"/><path d="M3 3l18 18"/></svg>`,
+    refresh: `<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16.5 10a6.5 6.5 0 1 1-1.9-4.6"/><path d="M16.5 3.8v3.7h-3.7"/></svg>`,
     error: `<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5L21 19.5H3L12 3.5z"/><path d="M12 9.5v4.5"/><circle cx="12" cy="16.8" r="0.9" fill="currentColor"/></svg>`,
     spinner: `<svg class="is-spinning" viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="10" cy="10" r="7" opacity="0.25"/><path d="M10 3a7 7 0 0 1 7 7"/></svg>`,
     radar: `<svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7.5" opacity="0.35"/><circle cx="10" cy="10" r="4" opacity="0.7"/><path d="M10 10L15.3 4.7"/><circle cx="10" cy="10" r="1.2" fill="currentColor"/></svg>`,
@@ -54,6 +56,16 @@
     publicRegion: "All",
     publicQuery: "",
     publicLiveOnly: false,
+    publicFeedCategory: "",
+    publicCategoryCounts: {
+      live_on: 0,
+      live_intermittent: 0,
+      static_refresh: 0,
+      offline_disabled: 0
+    },
+    publicRefreshRunning: false,
+    publicRefreshPollTimer: null,
+    publicRefreshStatus: null,
     publicLoadedOnce: false,
     publicSearchTimer: null,
     pollInFlight: false,
@@ -73,6 +85,8 @@
     dom.countAuth = qs("count-auth");
     dom.countPermission = qs("count-permission");
     dom.countOff = qs("count-off");
+    dom.countDisabled = qs("count-disabled");
+    dom.statDisabled = qs("stat-disabled");
     dom.statMobile = qs("stat-mobile");
     dom.countMobile = qs("count-mobile");
     dom.statPills = Array.from(document.querySelectorAll(".stat-pill[data-stat-filter]"));
@@ -92,6 +106,7 @@
     dom.searchInput = qs("search-input");
     dom.btnClearSearch = qs("btn-clear-search");
     dom.statusFilterBtns = Array.from(document.querySelectorAll("#status-filters .seg-btn"));
+    dom.filterDisabledBtn = qs("filter-disabled-btn");
     dom.filterErrorBtn = qs("filter-error-btn");
     dom.gridButtons = Array.from(document.querySelectorAll("#grid-switcher .seg-btn"));
     dom.btnRefresh = qs("btn-refresh");
@@ -162,6 +177,7 @@
     dom.focusIp = qs("focus-ip");
     dom.focusVendor = qs("focus-vendor");
     dom.focusStreamType = qs("focus-stream-type");
+    dom.focusFeedCategory = qs("focus-feed-category");
     dom.focusStatusPill = qs("focus-status-pill");
     dom.btnFocusPower = qs("btn-focus-power");
     dom.btnFocusRevoke = qs("btn-focus-revoke");
@@ -193,6 +209,22 @@
     dom.publicLiveOnly = qs("public-live-only");
     dom.publicLiveOnlyWrap = qs("public-live-only-wrap");
     dom.btnPublicSearch = qs("btn-public-search");
+    dom.btnRefreshPublicCatalog = qs("btn-refresh-public-catalog");
+    dom.publicRefreshIcon = qs("public-refresh-icon");
+    dom.publicRefreshBtnText = qs("public-refresh-btn-text");
+    dom.publicRefreshBanner = qs("public-refresh-banner");
+    dom.publicRefreshSpinner = qs("public-refresh-spinner");
+    dom.publicRefreshText = qs("public-refresh-text");
+    dom.publicRefreshProgressTrack = qs("public-refresh-progress-track");
+    dom.publicRefreshProgressBar = qs("public-refresh-progress-bar");
+    dom.publicCategoryTabs = qs("public-category-tabs");
+    dom.catTabBtns = Array.from(document.querySelectorAll("#public-category-tabs .cat-tab"));
+    dom.catCountAll = qs("cat-count-all");
+    dom.catCountLiveOn = qs("cat-count-live-on");
+    dom.catCountIntermittent = qs("cat-count-intermittent");
+    dom.catCountStatic = qs("cat-count-static");
+    dom.catCountOffline = qs("cat-count-offline");
+    dom.publicOfflineNote = qs("public-offline-note");
     dom.publicRegionPills = qs("public-region-pills");
     dom.publicResultsMeta = qs("public-results-meta");
     dom.publicError = qs("public-error");
@@ -331,6 +363,8 @@
     const raw = (cam.state || "").toLowerCase();
     if (raw === "permission_required") return "permission_required";
     if (cam.requires_permission && !cam.permission_granted) return "permission_required";
+    if (raw === "disabled" || raw === "not_transmitting") return "disabled";
+    if (!cam.enabled && (cam.disabled_reason || cam.transmitting === false)) return "disabled";
     if (raw === "live" && cam.enabled) return "live";
     if (raw === "connecting" && cam.enabled) return "connecting";
     if (raw === "auth_required") return "auth_required";
@@ -350,11 +384,102 @@
         return "PERMISSION";
       case "auth_required":
         return "LOCKED";
+      case "disabled":
+        return "DISABLED";
       case "error":
         return "ERROR";
       default:
         return "OFF";
     }
+  }
+
+  function normalizeFeedCategory(cam) {
+    if (!cam || typeof cam !== "object") return "static_refresh";
+    const explicit = String(cam.feed_category || "").trim().toLowerCase();
+    if (
+      cam.disabled === true ||
+      cam.transmitting === false ||
+      normalizeState(cam) === "disabled" ||
+      explicit === "offline_disabled"
+    ) {
+      return "offline_disabled";
+    }
+    if (explicit === "live_on" || explicit === "live_intermittent" || explicit === "static_refresh") {
+      return explicit;
+    }
+    const st = detectCameraStreamType(cam);
+    if (st === "snapshot") return "static_refresh";
+    if (st === "video" || cam.intermittent) return "live_intermittent";
+    return "live_on";
+  }
+
+  function getFeedCategoryMeta(feedCategory) {
+    switch (String(feedCategory || "").toLowerCase()) {
+      case "live_on":
+        return {
+          key: "live_on",
+          tileLabel: "Live On",
+          cardBadge: "LIVE FEED ON",
+          badgeClass: "public-type-badge--live",
+          cardClass: "public-card--live",
+          dotClass: "public-live-dot",
+          isLive: true,
+          isOffline: false,
+          title: "Live Feed (Online) — continuous transmitting live stream"
+        };
+      case "live_intermittent":
+        return {
+          key: "live_intermittent",
+          tileLabel: "Intermittent",
+          cardBadge: "INTERMITTENT",
+          badgeClass: "public-type-badge--intermittent",
+          cardClass: "public-card--intermittent",
+          dotClass: "public-intermittent-dot",
+          isLive: true,
+          isOffline: false,
+          title: "Live Feed (Intermittent) — rolling live clip or intermittent stream"
+        };
+      case "offline_disabled":
+        return {
+          key: "offline_disabled",
+          tileLabel: "Offline",
+          cardBadge: "DISABLED / OFFLINE",
+          badgeClass: "public-type-badge--offline",
+          cardClass: "public-card--offline",
+          dotClass: "public-offline-dot",
+          isLive: false,
+          isOffline: true,
+          title: "Offline (Disabled) — not transmitting; auto-removed after 3 days offline"
+        };
+      default:
+        return {
+          key: "static_refresh",
+          tileLabel: "Static Refresh",
+          cardBadge: "STATIC REFRESH",
+          badgeClass: "public-type-badge--snapshot",
+          cardClass: "",
+          dotClass: "",
+          isLive: false,
+          isOffline: false,
+          title: "Static / Refreshing — periodic snapshot image feed"
+        };
+    }
+  }
+
+  function formatDowntimeDuration(isoString) {
+    if (!isoString) return "";
+    const parsed = new Date(isoString);
+    if (Number.isNaN(parsed.getTime())) return "";
+    const diffSec = Math.max(0, Math.floor((Date.now() - parsed.getTime()) / 1000));
+    if (diffSec < 60) return "<1m";
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return `${diffMin}m`;
+    const diffHr = Math.floor(diffMin / 60);
+    const remMin = diffMin % 60;
+    if (diffHr < 24) return remMin > 0 ? `${diffHr}h ${remMin}m` : `${diffHr}h`;
+    const diffDays = Math.floor(diffHr / 24);
+    const remHr = diffHr % 24;
+    return remHr > 0 ? `${diffDays}d ${remHr}h` : `${diffDays}d`;
   }
 
   function detectCameraStreamType(cam) {
@@ -566,6 +691,10 @@
       stream_url: streamUrl || snapshotUrl,
       snapshot_url: snapshotUrl,
       stream_type: detectedType,
+      feed_category: src.feed_category || (detectedType === "snapshot" ? "static_refresh" : (detectedType === "video" ? "live_intermittent" : "live_on")),
+      transmitting: src.transmitting !== undefined ? Boolean(src.transmitting) : true,
+      disabled_reason: src.disabled_reason || null,
+      consecutive_failures: Number(src.consecutive_failures || 0) || 0,
       protocols: protos,
       discovery_sources: ["public_catalog"],
       open_ports: [],
@@ -826,6 +955,8 @@
         if (norm !== "auth_required" && !(cam.requires_auth && !cam.has_credentials)) return false;
       } else if (state.filterStatus === "off") {
         if (norm !== "off") return false;
+      } else if (state.filterStatus === "disabled") {
+        if (norm !== "disabled") return false;
       } else if (state.filterStatus === "error") {
         if (norm !== "error") return false;
       }
@@ -833,6 +964,7 @@
 
     const q = state.searchQuery.trim().toLowerCase();
     if (q) {
+      const feedCat = normalizeFeedCategory(cam);
       const haystack = [
         cam.name,
         cam.ip,
@@ -841,6 +973,8 @@
         cam.model,
         cam.stream_url,
         cam.stream_type,
+        feedCat,
+        getFeedCategoryMeta(feedCat).tileLabel,
         getStreamTypeMeta(detectCameraStreamType(cam)).label,
         ...(Array.isArray(cam.protocols) ? cam.protocols : []),
         ...(Array.isArray(cam.discovery_sources) ? cam.discovery_sources : [])
@@ -922,6 +1056,7 @@
     let auth = 0;
     let permission = 0;
     let off = 0;
+    let disabled = 0;
     let errors = 0;
 
     state.cameras.forEach((cam) => {
@@ -929,6 +1064,7 @@
       if (norm === "live" || norm === "connecting") live += 1;
       else if (norm === "permission_required") permission += 1;
       else if (norm === "auth_required") auth += 1;
+      else if (norm === "disabled") disabled += 1;
       else if (norm === "error") errors += 1;
       else off += 1;
     });
@@ -938,6 +1074,7 @@
     dom.countAuth.textContent = String(auth);
     if (dom.countPermission) dom.countPermission.textContent = String(permission);
     dom.countOff.textContent = String(off);
+    if (dom.countDisabled) dom.countDisabled.textContent = String(disabled);
     if (dom.countMobile) {
       dom.countMobile.textContent = String(state.mobileDevices.length);
     }
@@ -1079,10 +1216,13 @@
     const streamTypePill = document.createElement("span");
     streamTypePill.className = "stream-type-pill";
 
+    const feedCatPill = document.createElement("span");
+    feedCatPill.className = "feed-cat-pill";
+
     const statusPill = document.createElement("span");
     statusPill.className = "status-pill";
 
-    hudBadges.append(streamTypePill, statusPill);
+    hudBadges.append(streamTypePill, feedCatPill, statusPill);
 
     const clockEl = document.createElement("span");
     clockEl.className = "cam-hud-clock mono";
@@ -1189,6 +1329,7 @@
         vendorBadge,
         ipEl,
         streamTypePill,
+        feedCatPill,
         statusPill,
         clockEl,
         overlay,
@@ -1231,6 +1372,12 @@
     els.streamTypePill.className = `stream-type-pill stream-type-pill--${streamMeta.kind}`;
     els.streamTypePill.textContent = streamMeta.label;
     els.streamTypePill.title = streamMeta.title;
+
+    const feedCat = normalizeFeedCategory(cam);
+    const feedCatMeta = getFeedCategoryMeta(feedCat);
+    els.feedCatPill.className = `feed-cat-pill feed-cat-pill--${feedCatMeta.key}`;
+    els.feedCatPill.textContent = feedCatMeta.tileLabel;
+    els.feedCatPill.title = feedCatMeta.title;
 
     els.statusPill.className = `status-pill status-pill--${normState}`;
     els.statusPill.textContent = getStatusLabel(normState);
@@ -1310,7 +1457,7 @@
     }
 
     // Center state overlay (rebuild buttons only when signature changes)
-    const overlaySig = `${normState}|${cam.error || ""}|${cam.requires_auth ? 1 : 0}|${cam.has_credentials ? 1 : 0}|${cam.requires_permission ? 1 : 0}|${cam.permission_granted ? 1 : 0}|${isBusy ? 1 : 0}|${cam.model || ""}|${cam.ip || ""}`;
+    const overlaySig = `${normState}|${cam.error || ""}|${cam.disabled_reason || ""}|${cam.feed_category || ""}|${cam.requires_auth ? 1 : 0}|${cam.has_credentials ? 1 : 0}|${cam.requires_permission ? 1 : 0}|${cam.permission_granted ? 1 : 0}|${isBusy ? 1 : 0}|${cam.model || ""}|${cam.ip || ""}`;
     if (tile.lastOverlaySignature !== overlaySig) {
       tile.lastOverlaySignature = overlaySig;
       renderTileOverlay(els, cam, normState, isBusy);
@@ -1331,9 +1478,9 @@
       els.btnPower.className = "tool-btn";
       els.btnPower.title = normState === "permission_required"
         ? "Ask Permission & Connect"
-        : "Turn Camera ON";
+        : (normState === "disabled" ? "Retry Connection" : "Turn Camera ON");
       els.btnPower.setAttribute("aria-label", `Turn on ${displayName}`);
-      if (powerLabel) powerLabel.textContent = "Off";
+      if (powerLabel) powerLabel.textContent = normState === "disabled" ? "Retry" : "Off";
     }
 
     const canRevoke = Boolean(cam.requires_permission && cam.permission_granted);
@@ -1349,7 +1496,7 @@
       ? `Edit Admin Credentials (${cam.username || "saved"})`
       : "Set Admin Password & Stream URL";
 
-    els.btnSnap.disabled = normState === "auth_required" || normState === "permission_required";
+    els.btnSnap.disabled = normState === "auth_required" || normState === "permission_required" || normState === "disabled";
   }
 
   function renderTileOverlay(els, cam, normState, isBusy) {
@@ -1404,6 +1551,34 @@
       els.overlayIcon.innerHTML = ICONS.spinner;
       els.overlayTitle.textContent = "Connecting to Stream...";
       els.overlayDesc.textContent = cam.stream_url || cam.ip || "Establishing live video connection";
+      return;
+    }
+
+    if (normState === "disabled") {
+      els.overlay.className = "cam-state-overlay cam-state-overlay--disabled";
+      els.overlayIcon.className = "overlay-icon overlay-icon--disabled";
+      els.overlayIcon.innerHTML = ICONS.signalOff;
+      els.overlayTitle.textContent = "Not Transmitting \u2014 Auto-Disabled";
+      els.overlayDesc.textContent =
+        cam.error || "Auto-disabled: camera is not transmitting. Stream worker stopped to save resources.";
+
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "btn btn-primary btn-sm";
+      retryBtn.disabled = isBusy;
+      retryBtn.textContent = isBusy ? "Retrying..." : "Retry Connection";
+      retryBtn.addEventListener("click", () => toggleCamera(cam, true, true));
+
+      if (state.cloudMode) {
+        els.overlayActions.append(retryBtn);
+      } else {
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "btn btn-secondary btn-sm";
+        editBtn.textContent = "Edit Stream";
+        editBtn.addEventListener("click", () => openCredsModal(cam.id));
+        els.overlayActions.append(retryBtn, editBtn);
+      }
       return;
     }
 
@@ -2162,6 +2337,8 @@
     } else if (modalId === "add-modal") {
       dom.addPassword.value = "";
       resetPasswordInput(dom.addPassword);
+    } else if (modalId === "public-cams-modal") {
+      stopPublicRefreshPolling();
     }
 
     const anyOpen = Array.from(document.querySelectorAll(".modal-backdrop")).some((m) => !m.hidden);
@@ -2483,12 +2660,21 @@
       dom.focusStreamType.hidden = false;
     }
 
+    if (dom.focusFeedCategory) {
+      const focusFeedCat = normalizeFeedCategory(cam);
+      const focusFeedMeta = getFeedCategoryMeta(focusFeedCat);
+      dom.focusFeedCategory.className = `feed-cat-pill feed-cat-pill--${focusFeedMeta.key}`;
+      dom.focusFeedCategory.textContent = focusFeedMeta.tileLabel;
+      dom.focusFeedCategory.title = focusFeedMeta.title;
+      dom.focusFeedCategory.hidden = false;
+    }
+
     dom.focusStatusPill.className = `status-pill status-pill--${normState}`;
     dom.focusStatusPill.textContent = getStatusLabel(normState);
 
     dom.btnFocusPower.textContent = cam.enabled && (normState === "live" || normState === "connecting")
       ? "Turn Off"
-      : "Turn On";
+      : (normState === "disabled" ? "Retry Connection" : "Turn On");
     dom.btnFocusPower.disabled = state.busyIds.has(cam.id);
 
     if (dom.btnFocusRevoke) {
@@ -2601,6 +2787,15 @@
       } else if (normState === "connecting") {
         title.textContent = "Connecting to Stream...";
         desc.textContent = cam.stream_url || "Waiting for video frames...";
+      } else if (normState === "disabled") {
+        title.textContent = "Not Transmitting \u2014 Auto-Disabled";
+        desc.textContent = cam.error || "Auto-disabled: camera is not transmitting.";
+        const retry = document.createElement("button");
+        retry.type = "button";
+        retry.className = "btn btn-primary";
+        retry.textContent = "Retry Connection";
+        retry.addEventListener("click", () => toggleCamera(cam, true, true));
+        actions.append(retry);
       } else if (normState === "error") {
         title.textContent = "Stream Error";
         desc.textContent = cam.error || "Unable to connect to stream.";
@@ -2793,8 +2988,196 @@
     }
   }
 
+  function syncPublicCategoryTabsUI(counts) {
+    if (counts && typeof counts === "object") {
+      state.publicCategoryCounts = {
+        live_on: Number(counts.live_on || 0) || 0,
+        live_intermittent: Number(counts.live_intermittent || 0) || 0,
+        static_refresh: Number(counts.static_refresh || 0) || 0,
+        offline_disabled: Number(counts.offline_disabled || 0) || 0
+      };
+    }
+    const c = state.publicCategoryCounts;
+    const activeTotal = c.live_on + c.live_intermittent + c.static_refresh;
+    if (dom.catCountAll) dom.catCountAll.textContent = activeTotal.toLocaleString();
+    if (dom.catCountLiveOn) dom.catCountLiveOn.textContent = c.live_on.toLocaleString();
+    if (dom.catCountIntermittent) dom.catCountIntermittent.textContent = c.live_intermittent.toLocaleString();
+    if (dom.catCountStatic) dom.catCountStatic.textContent = c.static_refresh.toLocaleString();
+    if (dom.catCountOffline) dom.catCountOffline.textContent = c.offline_disabled.toLocaleString();
+
+    if (Array.isArray(dom.catTabBtns)) {
+      dom.catTabBtns.forEach((btn) => {
+        const isAct = (btn.dataset.feedCategory || "") === state.publicFeedCategory;
+        btn.classList.toggle("is-active", isAct);
+        btn.setAttribute("aria-selected", String(isAct));
+      });
+    }
+    if (dom.publicOfflineNote) {
+      dom.publicOfflineNote.hidden = state.publicFeedCategory !== "offline_disabled";
+    }
+  }
+
+  function stopPublicRefreshPolling() {
+    if (state.publicRefreshPollTimer !== null) {
+      window.clearTimeout(state.publicRefreshPollTimer);
+      state.publicRefreshPollTimer = null;
+    }
+  }
+
+  function renderPublicRefreshStatus(status) {
+    state.publicRefreshStatus = status || null;
+    const running = Boolean(status && status.running);
+    state.publicRefreshRunning = running;
+
+    if (dom.btnRefreshPublicCatalog) {
+      dom.btnRefreshPublicCatalog.disabled = running;
+    }
+    if (dom.publicRefreshIcon) {
+      dom.publicRefreshIcon.innerHTML = running ? ICONS.spinnerSm : ICONS.refresh;
+    }
+    if (dom.publicRefreshBtnText) {
+      dom.publicRefreshBtnText.textContent = running ? "Discovering..." : "Discover & Verify Cams";
+    }
+
+    if (!dom.publicRefreshBanner || !status) return;
+
+    const checked = Number(status.checked || 0) || 0;
+    const totalToCheck = Number(status.total_to_check || 0) || 0;
+    const added = Number(status.added || 0) || 0;
+    const updated = Number(status.updated || 0) || 0;
+    const disabled = Number(status.disabled || 0) || 0;
+    const pruned3d = Number(status.pruned_3d || 0) || 0;
+    const catalogTotal = Number(status.catalog_total || 0) || 0;
+    const stage = String(status.stage || "").trim();
+    const lastError = status.last_error ? String(status.last_error) : "";
+
+    if (!running && !status.started_at && !status.finished_at && !lastError) {
+      dom.publicRefreshBanner.hidden = true;
+      return;
+    }
+
+    dom.publicRefreshBanner.hidden = false;
+    dom.publicRefreshBanner.classList.toggle("is-done", !running && !lastError);
+    dom.publicRefreshBanner.classList.toggle("is-error", !running && Boolean(lastError));
+
+    if (running) {
+      const stagePrefix = stage && stage !== "running" ? ` (${stage})` : "";
+      const progressPart = totalToCheck > 0 ? `${checked}/${totalToCheck} checked` : `${checked} checked`;
+      dom.publicRefreshText.textContent =
+        `Discovering & verifying${stagePrefix}... ${progressPart} | +${added} added | ${disabled} disabled | ${pruned3d} pruned >3d`;
+      if (dom.publicRefreshProgressTrack && dom.publicRefreshProgressBar) {
+        dom.publicRefreshProgressTrack.hidden = false;
+        const pct = totalToCheck > 0 ? Math.max(8, Math.min(100, Math.round((checked / totalToCheck) * 100))) : 18;
+        dom.publicRefreshProgressBar.style.width = `${pct}%`;
+      }
+    } else if (lastError) {
+      dom.publicRefreshText.textContent = `Discovery & verification error: ${lastError}`;
+      if (dom.publicRefreshProgressTrack) dom.publicRefreshProgressTrack.hidden = true;
+    } else {
+      const totalSuffix = catalogTotal > 0 ? ` (${catalogTotal.toLocaleString()} catalog total)` : "";
+      dom.publicRefreshText.textContent =
+        `Discovery & verification complete \u2014 ${checked} checked | +${added} added | ${updated} updated | ${disabled} disabled | ${pruned3d} pruned >3d${totalSuffix}`;
+      if (dom.publicRefreshProgressTrack && dom.publicRefreshProgressBar) {
+        dom.publicRefreshProgressTrack.hidden = false;
+        dom.publicRefreshProgressBar.style.width = "100%";
+      }
+    }
+  }
+
+  async function pollPublicRefreshStatus() {
+    stopPublicRefreshPolling();
+    if (!dom.publicCamsModal || dom.publicCamsModal.hidden) return;
+
+    const res = await apiRequest("/api/public-cameras/refresh/status");
+    if (!res.ok || !res.data) {
+      state.publicRefreshRunning = false;
+      if (dom.btnRefreshPublicCatalog) dom.btnRefreshPublicCatalog.disabled = false;
+      if (dom.publicRefreshIcon) dom.publicRefreshIcon.innerHTML = ICONS.refresh;
+      if (dom.publicRefreshBtnText) dom.publicRefreshBtnText.textContent = "Discover & Verify Cams";
+      return;
+    }
+
+    renderPublicRefreshStatus(res.data);
+    if (res.data.running) {
+      state.publicRefreshPollTimer = window.setTimeout(pollPublicRefreshStatus, 1200);
+    } else {
+      await loadPublicCameras();
+      if (res.data.last_error) {
+        showToast(`Public camera refresh error: ${res.data.last_error}`, "error");
+      } else {
+        const added = Number(res.data.added || 0) || 0;
+        const disabled = Number(res.data.disabled || 0) || 0;
+        const pruned = Number(res.data.pruned_3d || 0) || 0;
+        showToast(
+          `Catalog refreshed: +${added} added, ${disabled} disabled, ${pruned} pruned (>3d offline).`,
+          "success"
+        );
+      }
+    }
+  }
+
+  async function triggerPublicCatalogRefresh() {
+    if (state.publicRefreshRunning) return;
+    if (dom.btnRefreshPublicCatalog) dom.btnRefreshPublicCatalog.disabled = true;
+    if (dom.publicRefreshIcon) dom.publicRefreshIcon.innerHTML = ICONS.spinnerSm;
+    if (dom.publicRefreshBtnText) dom.publicRefreshBtnText.textContent = "Discovering...";
+    if (dom.publicRefreshBanner) {
+      dom.publicRefreshBanner.hidden = false;
+      dom.publicRefreshBanner.classList.remove("is-done", "is-error");
+      dom.publicRefreshText.textContent = state.cloudMode
+        ? "Running quick cloud discovery & verification..."
+        : "Starting background discovery & verification...";
+      if (dom.publicRefreshProgressTrack && dom.publicRefreshProgressBar) {
+        dom.publicRefreshProgressTrack.hidden = false;
+        dom.publicRefreshProgressBar.style.width = "15%";
+      }
+    }
+
+    const res = await apiRequest("/api/public-cameras/refresh", {
+      method: "POST",
+      body: { discover_apis: true }
+    });
+
+    if (!res.ok || !res.data) {
+      state.publicRefreshRunning = false;
+      if (dom.btnRefreshPublicCatalog) dom.btnRefreshPublicCatalog.disabled = false;
+      if (dom.publicRefreshIcon) dom.publicRefreshIcon.innerHTML = ICONS.refresh;
+      if (dom.publicRefreshBtnText) dom.publicRefreshBtnText.textContent = "Discover & Verify Cams";
+      const errMsg = getErrorMessage(res, "Unable to refresh public cameras.");
+      if (dom.publicRefreshBanner) {
+        dom.publicRefreshBanner.hidden = false;
+        dom.publicRefreshBanner.classList.add("is-error");
+        dom.publicRefreshText.textContent = errMsg;
+      }
+      showToast(errMsg, "error");
+      return;
+    }
+
+    const statusPayload = res.data.refresh_status || res.data;
+    if (res.data.feed_category_counts) {
+      syncPublicCategoryTabsUI(res.data.feed_category_counts);
+    }
+    renderPublicRefreshStatus(statusPayload);
+
+    if (statusPayload.running) {
+      showToast("Background camera discovery & verification started.", "info", 3200);
+      stopPublicRefreshPolling();
+      state.publicRefreshPollTimer = window.setTimeout(pollPublicRefreshStatus, 1000);
+    } else {
+      await loadPublicCameras();
+      const added = Number(statusPayload.added || 0) || 0;
+      const disabled = Number(statusPayload.disabled || 0) || 0;
+      const pruned = Number(statusPayload.pruned_3d || 0) || 0;
+      showToast(
+        `Catalog verified: +${added} added, ${disabled} disabled, ${pruned} pruned (>3d).`,
+        "success"
+      );
+    }
+  }
+
   function openPublicCamsModal() {
     syncPublicLiveOnlyUI();
+    syncPublicCategoryTabsUI();
     openModal("public-cams-modal");
     loadPublicCameras();
     window.setTimeout(() => dom.publicSearchInput.focus(), 40);
@@ -2817,10 +3200,14 @@
         state.publicRegion = region;
         if (isLivePill) {
           state.publicLiveOnly = true;
+          if (state.publicFeedCategory === "static_refresh" || state.publicFeedCategory === "offline_disabled") {
+            state.publicFeedCategory = "";
+          }
         } else if (prevWasLivePill && String(region).toLowerCase() === "all") {
           state.publicLiveOnly = false;
         }
         syncPublicLiveOnlyUI();
+        syncPublicCategoryTabsUI();
         loadPublicCameras();
       });
       dom.publicRegionPills.appendChild(btn);
@@ -2855,17 +3242,20 @@
 
       const pubStreamType = detectCameraStreamType(cam);
       const pubStreamMeta = getStreamTypeMeta(pubStreamType);
-      if (pubStreamMeta.isLiveVideo) {
-        card.classList.add("public-card--live");
+      const feedCat = normalizeFeedCategory(cam);
+      const feedCatMeta = getFeedCategoryMeta(feedCat);
+
+      if (feedCatMeta.cardClass) {
+        card.classList.add(feedCatMeta.cardClass);
       }
 
       const fallback = document.createElement("div");
       fallback.className = "public-thumb-fallback";
       fallback.innerHTML = ICONS.globe;
       const fallbackLabel = document.createElement("span");
-      fallbackLabel.textContent = pubStreamMeta.isLiveVideo
-        ? `${pubStreamMeta.subLabel} Live Video`
-        : "Photo Snapshot";
+      fallbackLabel.textContent = feedCatMeta.isOffline
+        ? "Offline / Not Transmitting"
+        : (pubStreamMeta.isLiveVideo ? `${pubStreamMeta.subLabel} Live Video` : "Static / Refreshing");
       fallback.appendChild(fallbackLabel);
 
       if (cam.snapshot_url) {
@@ -2890,22 +3280,22 @@
       }
 
       const typeBadge = document.createElement("span");
-      if (pubStreamMeta.isLiveVideo) {
-        typeBadge.className = "public-type-badge public-type-badge--live";
-        typeBadge.title = pubStreamMeta.title;
+      typeBadge.className = `public-type-badge ${feedCatMeta.badgeClass}`;
+      typeBadge.title = feedCatMeta.title;
+      if (feedCatMeta.dotClass) {
         const dot = document.createElement("span");
-        dot.className = "public-live-dot";
+        dot.className = feedCatMeta.dotClass;
         dot.setAttribute("aria-hidden", "true");
-        const mainText = document.createElement("span");
-        mainText.textContent = "LIVE VIDEO";
+        typeBadge.appendChild(dot);
+      }
+      const mainText = document.createElement("span");
+      mainText.textContent = feedCatMeta.cardBadge;
+      typeBadge.appendChild(mainText);
+      if (feedCatMeta.isLive) {
         const subText = document.createElement("span");
         subText.className = "public-type-sub";
         subText.textContent = pubStreamMeta.subLabel;
-        typeBadge.append(dot, mainText, subText);
-      } else {
-        typeBadge.className = "public-type-badge public-type-badge--snapshot";
-        typeBadge.title = pubStreamMeta.title;
-        typeBadge.textContent = "PHOTO SNAPSHOT";
+        typeBadge.appendChild(subText);
       }
       thumbWrap.appendChild(typeBadge);
 
@@ -2926,6 +3316,16 @@
 
       body.append(title, loc, provider);
 
+      if (feedCatMeta.isOffline) {
+        const downEl = document.createElement("div");
+        downEl.className = "public-card-downtime";
+        const downDur = formatDowntimeDuration(cam.first_failed_at);
+        downEl.textContent = downDur
+          ? `Down ${downDur} \u2022 Auto-removes after 3 days offline`
+          : "Not transmitting \u2022 Auto-removes after 3 days offline";
+        body.appendChild(downEl);
+      }
+
       const footer = document.createElement("div");
       footer.className = "public-card-footer";
 
@@ -2936,9 +3336,17 @@
       const already = isPublicCamAlreadyAdded(cam);
       const addBtn = document.createElement("button");
       addBtn.type = "button";
-      addBtn.className = already ? "btn btn-secondary btn-sm" : "btn btn-primary btn-sm";
-      addBtn.textContent = already ? "Added \u2713" : "Add to Dashboard";
-      addBtn.addEventListener("click", () => addPublicCamera(cam, addBtn));
+      if (feedCatMeta.isOffline) {
+        const downDur = formatDowntimeDuration(cam.first_failed_at);
+        addBtn.className = "btn btn-ghost btn-sm";
+        addBtn.disabled = true;
+        addBtn.textContent = downDur ? `Offline (${downDur})` : "Offline (Disabled)";
+        addBtn.title = "Disabled because this camera is not transmitting";
+      } else {
+        addBtn.className = already ? "btn btn-secondary btn-sm" : "btn btn-primary btn-sm";
+        addBtn.textContent = already ? "Added \u2713" : "Add to Dashboard";
+        addBtn.addEventListener("click", () => addPublicCamera(cam, addBtn));
+      }
 
       footer.append(regionChip, addBtn);
       card.append(thumbWrap, body, footer);
@@ -2958,7 +3366,13 @@
     if (state.publicRegion && state.publicRegion !== "All") {
       params.set("region", state.publicRegion);
     }
-    if (liveOnly) {
+    if (state.publicFeedCategory) {
+      params.set("feed_category", state.publicFeedCategory);
+      if (state.publicFeedCategory === "offline_disabled") {
+        params.set("include_disabled", "1");
+      }
+    }
+    if (liveOnly && state.publicFeedCategory !== "static_refresh" && state.publicFeedCategory !== "offline_disabled") {
       params.set("live_only", "1");
     }
     params.set("limit", "60");
@@ -2982,6 +3396,18 @@
       ? res.data.live_video_count
       : cameras.filter((c) => getStreamTypeMeta(detectCameraStreamType(c)).isLiveVideo).length;
     const sources = Array.isArray(res.data.sources) ? res.data.sources.join(", ") : "";
+
+    if (res.data.feed_category_counts && typeof res.data.feed_category_counts === "object") {
+      syncPublicCategoryTabsUI(res.data.feed_category_counts);
+    } else {
+      syncPublicCategoryTabsUI();
+    }
+    if (res.data.refresh_status && typeof res.data.refresh_status === "object") {
+      renderPublicRefreshStatus(res.data.refresh_status);
+      if (res.data.refresh_status.running && state.publicRefreshPollTimer === null) {
+        state.publicRefreshPollTimer = window.setTimeout(pollPublicRefreshStatus, 1200);
+      }
+    }
 
     syncPublicLiveOnlyUI();
     renderPublicRegionPills(regions);
@@ -3254,14 +3680,38 @@
     dom.btnConfirmDelete.addEventListener("click", confirmDeleteCamera);
     dom.btnPermGrant.addEventListener("click", grantCameraPermission);
 
-    // Public cameras search & Live Video Only toggle
+    // Public cameras search, category tabs, discovery/verify button & Live Video Only toggle
+    if (dom.btnRefreshPublicCatalog) {
+      dom.btnRefreshPublicCatalog.addEventListener("click", triggerPublicCatalogRefresh);
+    }
+    if (Array.isArray(dom.catTabBtns)) {
+      dom.catTabBtns.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const nextCat = btn.dataset.feedCategory || "";
+          state.publicFeedCategory = nextCat;
+          if (nextCat === "static_refresh" || nextCat === "offline_disabled") {
+            state.publicLiveOnly = false;
+            if (state.publicRegion.toLowerCase() === "live video") {
+              state.publicRegion = "All";
+            }
+          }
+          syncPublicLiveOnlyUI();
+          syncPublicCategoryTabsUI();
+          loadPublicCameras();
+        });
+      });
+    }
     if (dom.publicLiveOnly) {
       dom.publicLiveOnly.addEventListener("change", () => {
         state.publicLiveOnly = Boolean(dom.publicLiveOnly.checked);
+        if (state.publicLiveOnly && (state.publicFeedCategory === "static_refresh" || state.publicFeedCategory === "offline_disabled")) {
+          state.publicFeedCategory = "";
+        }
         if (!state.publicLiveOnly && state.publicRegion.toLowerCase() === "live video") {
           state.publicRegion = "All";
         }
         syncPublicLiveOnlyUI();
+        syncPublicCategoryTabsUI();
         loadPublicCameras();
       });
     }

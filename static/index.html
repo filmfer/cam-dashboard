@@ -51,6 +51,11 @@
           <span class="stat-label">Off</span>
           <span class="stat-value" id="count-off">0</span>
         </button>
+        <button type="button" class="stat-pill stat-pill--disabled" data-stat-filter="disabled" id="stat-disabled" title="Filter auto-disabled non-transmitting cameras">
+          <span class="status-dot status-dot--disabled"></span>
+          <span class="stat-label">Disabled</span>
+          <span class="stat-value" id="count-disabled">0</span>
+        </button>
         <button type="button" class="stat-pill stat-pill--mobile" id="stat-mobile" title="Jump to Connected Mobile Devices (LAN)" aria-controls="mobile-devices-section">
           <svg class="stat-mobile-icon" viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="5.5" y="2.2" width="9" height="15.6" rx="1.8"/>
@@ -130,6 +135,7 @@
           <button type="button" class="seg-btn" data-filter="permission_required">Permission</button>
           <button type="button" class="seg-btn" data-filter="auth_required">Auth Required</button>
           <button type="button" class="seg-btn" data-filter="off">Off</button>
+          <button type="button" class="seg-btn" data-filter="disabled" id="filter-disabled-btn">Disabled</button>
           <button type="button" class="seg-btn" data-filter="error" id="filter-error-btn" hidden>Error</button>
         </div>
       </div>
@@ -511,6 +517,7 @@
           <span class="mono focus-ip" id="focus-ip"></span>
           <span class="vendor-badge" id="focus-vendor" hidden></span>
           <span class="stream-type-pill" id="focus-stream-type" hidden></span>
+          <span class="feed-cat-pill" id="focus-feed-category" hidden></span>
           <span class="status-pill" id="focus-status-pill">OFF</span>
         </div>
         <div class="focus-header-actions">
@@ -630,6 +637,61 @@
             <span class="toggle-label">Live Video Only</span>
           </label>
           <button type="button" class="btn btn-secondary btn-sm" id="btn-public-search">Search</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-refresh-public-catalog" title="Discover new public cameras and verify live stream health in the background">
+            <span class="btn-icon" id="public-refresh-icon" aria-hidden="true">
+              <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M16.5 10a6.5 6.5 0 1 1-1.9-4.6"/>
+                <path d="M16.5 3.8v3.7h-3.7"/>
+              </svg>
+            </span>
+            <span id="public-refresh-btn-text">Discover &amp; Verify Cams</span>
+          </button>
+        </div>
+
+        <div class="public-refresh-banner" id="public-refresh-banner" hidden role="status" aria-live="polite">
+          <div class="public-refresh-banner-top">
+            <span class="public-refresh-spinner" id="public-refresh-spinner" aria-hidden="true"></span>
+            <span class="public-refresh-text" id="public-refresh-text">Discovering &amp; verifying public cameras...</span>
+          </div>
+          <div class="public-refresh-progress-track" id="public-refresh-progress-track">
+            <div class="public-refresh-progress-bar" id="public-refresh-progress-bar"></div>
+          </div>
+        </div>
+
+        <div class="public-category-tabs" id="public-category-tabs" role="tablist" aria-label="Filter public cameras by feed category">
+          <button type="button" class="cat-tab is-active" data-feed-category="" id="cat-tab-all" role="tab" aria-selected="true">
+            <span class="cat-tab-label">All Active</span>
+            <span class="cat-tab-count mono" id="cat-count-all">0</span>
+          </button>
+          <button type="button" class="cat-tab cat-tab--live-on" data-feed-category="live_on" id="cat-tab-live-on" role="tab" aria-selected="false">
+            <span class="cat-dot cat-dot--live-on" aria-hidden="true"></span>
+            <span class="cat-tab-label">Live Feed (Online)</span>
+            <span class="cat-tab-count mono" id="cat-count-live-on">0</span>
+          </button>
+          <button type="button" class="cat-tab cat-tab--intermittent" data-feed-category="live_intermittent" id="cat-tab-intermittent" role="tab" aria-selected="false">
+            <span class="cat-dot cat-dot--intermittent" aria-hidden="true"></span>
+            <span class="cat-tab-label">Live Feed (Intermittent)</span>
+            <span class="cat-tab-count mono" id="cat-count-intermittent">0</span>
+          </button>
+          <button type="button" class="cat-tab cat-tab--static" data-feed-category="static_refresh" id="cat-tab-static" role="tab" aria-selected="false">
+            <span class="cat-icon cat-icon--static" aria-hidden="true">
+              <svg viewBox="0 0 20 20" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3.5 6.8A1.8 1.8 0 0 1 5.3 5h1.5l1-1.5h4.4l1 1.5h1.5a1.8 1.8 0 0 1 1.8 1.8v7.4a1.8 1.8 0 0 1-1.8 1.8H5.3a1.8 1.8 0 0 1-1.8-1.8V6.8z"/>
+                <circle cx="10" cy="10.5" r="2.6"/>
+              </svg>
+            </span>
+            <span class="cat-tab-label">Static / Refreshing</span>
+            <span class="cat-tab-count mono" id="cat-count-static">0</span>
+          </button>
+          <button type="button" class="cat-tab cat-tab--offline" data-feed-category="offline_disabled" id="cat-tab-offline" role="tab" aria-selected="false" title="Non-transmitting cameras are auto-disabled and auto-removed after 3 days offline">
+            <span class="cat-dot cat-dot--offline" aria-hidden="true"></span>
+            <span class="cat-tab-label">Offline (Disabled)</span>
+            <span class="cat-tab-count mono" id="cat-count-offline">0</span>
+          </button>
+        </div>
+
+        <div class="public-offline-note" id="public-offline-note" hidden>
+          Non-transmitting cameras are automatically disabled and permanently auto-removed after 3 days offline.
         </div>
 
         <div class="public-region-pills" id="public-region-pills" role="group" aria-label="Filter public cameras by region"></div>

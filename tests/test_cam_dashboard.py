@@ -39,6 +39,7 @@ if str(CAM_DASHBOARD_DIR) not in sys.path:
 import camera_manager  # noqa: E402
 import oui_vendors  # noqa: E402
 import public_cameras  # noqa: E402
+import public_catalog_engine  # noqa: E402
 import scanner  # noqa: E402
 import server  # noqa: E402
 import storage  # noqa: E402
@@ -72,6 +73,10 @@ EXPECTED_API_CAMERA_KEYS = EXPECTED_SCANNER_KEYS | {
     "stream_url",
     "snapshot_url",
     "stream_type",
+    "feed_category",
+    "transmitting",
+    "disabled_reason",
+    "consecutive_failures",
     "error",
 }
 
@@ -2835,6 +2840,7 @@ class TestVercelCloudModeAndSSRF(unittest.TestCase):
         fn_cfg = vercel_cfg.get("functions", {}).get("api/index.py", {})
         self.assertGreaterEqual(fn_cfg.get("maxDuration", 0), 10)
         self.assertIn("public_cameras.py", str(fn_cfg.get("includeFiles", "")))
+        self.assertIn("public_catalog_engine.py", str(fn_cfg.get("includeFiles", "")))
         self.assertIn("static/**", str(fn_cfg.get("includeFiles", "")))
 
         # 2. requirements.txt has zero third-party packages
@@ -2893,6 +2899,680 @@ class TestVercelCloudModeAndSSRF(unittest.TestCase):
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     top = node.module.split(".")[0]
                     self.assertIn(top, stdlib | local_mods, f"Non-stdlib import {top} in {py_path}")
+
+
+class _InProcessDashboardServer:
+    """Lightweight in-process stand-in for CamDashboardServer to invoke CamDashboardRequestHandler with zero sockets."""
+
+    def __init__(
+        self,
+        *,
+        data_file: Path,
+        catalog_engine: public_catalog_engine.PublicCatalogEngine,
+        public_search_fn: object = None,
+    ) -> None:
+        self.storage = storage.CameraStorage(data_file=data_file)
+        self.camera_manager = camera_manager.CameraManager(storage=self.storage)
+        self.static_dir = (CAM_DASHBOARD_DIR / "static").resolve()
+        self.discover_fn = lambda subnet=None, timeout=1.0: {"cameras": [], "mobile_devices": []}
+        self.public_search_fn = public_search_fn or server._default_search_public_cameras
+        self.catalog_engine = catalog_engine
+        self.quiet = True
+        self.is_scanning = False
+
+
+def _invoke_server_handler(
+    srv_obj: _InProcessDashboardServer,
+    method: str,
+    path: str,
+    body: dict | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    """Invoke server.CamDashboardRequestHandler completely in-process (zero sockets)."""
+    import io
+
+    payload = b""
+    req_headers: dict[str, str] = {"Host": "127.0.0.1:8787", "Accept": "application/json"}
+    if body is not None:
+        payload = json.dumps(body).encode("utf-8")
+        req_headers["Content-Type"] = "application/json"
+        req_headers["Content-Length"] = str(len(payload))
+
+    raw_req = f"{method} {path} HTTP/1.1\r\n".encode("ascii")
+    for k, v in req_headers.items():
+        raw_req += f"{k}: {v}\r\n".encode("ascii")
+    raw_req += b"\r\n" + payload
+
+    rfile = io.BytesIO(raw_req)
+    wfile = io.BytesIO()
+
+    class _FakeSocket:
+        def makefile(self, mode: str, *args: object, **kwargs: object) -> io.BytesIO:
+            return rfile if "r" in mode else wfile
+
+        def sendall(self, data: bytes) -> None:
+            wfile.write(data)
+
+        def close(self) -> None:
+            return
+
+    server.CamDashboardRequestHandler(_FakeSocket(), ("127.0.0.1", 0), srv_obj)  # type: ignore[arg-type]
+    raw_resp = wfile.getvalue()
+    head_bytes, _, resp_body = raw_resp.partition(b"\r\n\r\n")
+    lines = head_bytes.decode("iso-8859-1").split("\r\n")
+    status_code = int(lines[0].split(" ", 2)[1])
+    resp_headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if ":" in line:
+            hk, hv = line.split(":", 1)
+            resp_headers[hk.strip().lower()] = hv.strip()
+    return status_code, resp_headers, resp_body
+
+
+class TestCatalogEngineAndFeedCategories(unittest.TestCase):
+    """Focused tests for PublicCatalogEngine, 4 feed categories, search upgrades, refresh APIs, and auto-disable."""
+
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self._tmpdir.name) / "data"
+        self.data_file = self.data_dir / "cameras.json"
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+    def test_classify_feed_category_all_four_categories(self) -> None:
+        classify = public_catalog_engine.classify_feed_category
+
+        # 1. live_on: healthy continuous streams
+        self.assertEqual(
+            classify({"stream_type": "hls", "transmitting": True, "recent_checks": [True, True], "latency_ms": 180.0}),
+            "live_on",
+        )
+        self.assertEqual(classify({"stream_type": "mjpeg", "transmitting": True}), "live_on")
+        self.assertEqual(classify({"stream_type": "rtsp", "transmitting": True}), "live_on")
+
+        # 2. live_intermittent: rolling video clips, explicit flag, mixed checks, failures, or high latency
+        self.assertEqual(classify({"stream_type": "video", "transmitting": True}), "live_intermittent")
+        self.assertEqual(
+            classify({"stream_type": "hls", "transmitting": True, "intermittent": True}),
+            "live_intermittent",
+        )
+        self.assertEqual(
+            classify({"stream_type": "hls", "transmitting": True, "recent_checks": [True, False, True]}),
+            "live_intermittent",
+        )
+        self.assertEqual(
+            classify({"stream_type": "mjpeg", "transmitting": True, "consecutive_failures": 1}),
+            "live_intermittent",
+        )
+        self.assertEqual(
+            classify({"stream_type": "hls", "transmitting": True, "latency_ms": 2800.0}),
+            "live_intermittent",
+        )
+
+        # 3. static_refresh: transmitting snapshot feeds
+        self.assertEqual(classify({"stream_type": "snapshot", "transmitting": True}), "static_refresh")
+
+        # 4. offline_disabled: disabled, non-transmitting, or dashboard auto-disabled state
+        self.assertEqual(classify({"stream_type": "hls", "disabled": True}), "offline_disabled")
+        self.assertEqual(classify({"stream_type": "mjpeg", "transmitting": False}), "offline_disabled")
+        self.assertEqual(classify({"stream_type": "snapshot", "state": "disabled"}), "offline_disabled")
+        self.assertEqual(
+            classify({"stream_type": "hls", "disabled_reason": "not_transmitting"}),
+            "offline_disabled",
+        )
+
+        # storage.infer_feed_category aligns with all 4 canonical categories
+        self.assertEqual(storage.infer_feed_category("hls", transmitting=True), "live_on")
+        self.assertEqual(storage.infer_feed_category("video", transmitting=True), "live_intermittent")
+        self.assertEqual(storage.infer_feed_category("hls", transmitting=True, consecutive_failures=1), "live_intermittent")
+        self.assertEqual(storage.infer_feed_category("snapshot", transmitting=True), "static_refresh")
+        self.assertEqual(storage.infer_feed_category("hls", transmitting=False), "offline_disabled")
+        self.assertEqual(storage.infer_feed_category("hls", disabled=True), "offline_disabled")
+
+    def test_catalog_engine_background_discovery_health_perms_and_3day_prune(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        discovered_batch = [
+            {
+                "id": "pub-eng-hls-ok",
+                "name": "Lisbon Harbor Live",
+                "city": "Lisbon",
+                "country": "Portugal",
+                "region": "Portugal & Azores",
+                "provider": "OpenPort",
+                "stream_url": "https://cam.example.org/lisbon/index.m3u8",
+                "snapshot_url": "https://cam.example.org/lisbon/thumb.jpg",
+                "stream_type": "hls",
+            },
+            {
+                "id": "pub-eng-hls-flaky",
+                "name": "Porto Bridge Live",
+                "city": "Porto",
+                "country": "Portugal",
+                "region": "Portugal & Azores",
+                "provider": "OpenPort",
+                "stream_url": "https://cam.example.org/porto/index.m3u8",
+                "snapshot_url": "https://cam.example.org/porto/thumb.jpg",
+                "stream_type": "hls",
+            },
+            {
+                "id": "pub-eng-snap-down",
+                "name": "Faro Coast Snap",
+                "city": "Faro",
+                "country": "Portugal",
+                "region": "Portugal & Azores",
+                "provider": "CoastCam",
+                "stream_url": "https://cam.example.org/faro/snap.jpg",
+                "snapshot_url": "https://cam.example.org/faro/snap.jpg",
+                "stream_type": "snapshot",
+            },
+        ]
+
+        probe_outcomes: dict[str, tuple[bool, float | None, str]] = {
+            "pub-eng-hls-ok": (True, 140.0, "ok"),
+            "pub-eng-hls-flaky": (False, 520.0, "http_503"),
+            "pub-eng-snap-down": (False, 800.0, "http_502"),
+        }
+
+        engine = public_catalog_engine.PublicCatalogEngine(
+            data_dir=self.data_dir,
+            discover_fn=lambda: list(discovered_batch),
+            probe_fn=lambda cam: probe_outcomes.get(cam["id"], (True, 100.0, "ok")),
+            max_workers=4,
+        )
+
+        # 1. Background discovery adds cameras and disables non-transmitting ones
+        start_st = engine.start_background_refresh(verify_sample=10, discover_apis=True)
+        self.assertIn("running", start_st)
+        final_st = engine.wait_for_refresh(timeout=10.0)
+        self.assertFalse(final_st["running"])
+        self.assertEqual(final_st["stage"], "done")
+        self.assertEqual(final_st["added"], 3)
+        self.assertEqual(final_st["checked"], 3)
+        self.assertEqual(final_st["disabled"], 2)
+        self.assertEqual(final_st["catalog_total"], 3)
+        self.assertIsNone(final_st["last_error"])
+
+        ok_cam = engine.get_camera("pub-eng-hls-ok")
+        flaky_cam = engine.get_camera("pub-eng-hls-flaky")
+        down_cam = engine.get_camera("pub-eng-snap-down")
+        assert ok_cam is not None and flaky_cam is not None and down_cam is not None
+
+        self.assertTrue(ok_cam["transmitting"])
+        self.assertFalse(ok_cam["disabled"])
+        self.assertEqual(ok_cam["feed_category"], "live_on")
+
+        self.assertFalse(flaky_cam["transmitting"])
+        self.assertTrue(flaky_cam["disabled"])
+        self.assertEqual(flaky_cam["feed_category"], "offline_disabled")
+        self.assertIsNotNone(flaky_cam["first_failed_at"])
+
+        # 2. Verify 0o700 dir and 0o600 catalog file permissions
+        self.assertTrue(engine.catalog_file.is_file())
+        self.assertEqual(stat.S_IMODE(os.stat(self.data_dir).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(engine.catalog_file).st_mode), 0o600)
+
+        # 3. Recovering flaky HLS camera becomes transmitting + live_intermittent (mixed recent_checks)
+        probe_outcomes["pub-eng-hls-flaky"] = (True, 220.0, "ok")
+        st2 = engine.run_refresh_sync(verify_sample=10, discover_apis=True)
+        self.assertEqual(st2["added"], 0, "Re-discovery must not duplicate existing cameras")
+        recovered = engine.get_camera("pub-eng-hls-flaky")
+        assert recovered is not None
+        self.assertTrue(recovered["transmitting"])
+        self.assertFalse(recovered["disabled"])
+        self.assertIsNone(recovered["first_failed_at"])
+        self.assertEqual(recovered["consecutive_failures"], 0)
+        self.assertEqual(recovered["feed_category"], "live_intermittent")
+
+        # 4. Exact 3-day auto-prune boundary: 71h kept disabled vs 73h pruned
+        now_dt = datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
+        t_71h_ago = now_dt - timedelta(hours=71)
+        t_73h_ago = now_dt - timedelta(hours=73)
+
+        engine.upsert_camera(
+            {
+                "id": "pub-eng-down-71h",
+                "name": "Kept 71h Down",
+                "stream_url": "https://cam.example.org/down71.jpg",
+                "stream_type": "snapshot",
+            },
+            save=False,
+        )
+        engine.upsert_camera(
+            {
+                "id": "pub-eng-down-73h",
+                "name": "Pruned 73h Down",
+                "stream_url": "https://cam.example.org/down73.jpg",
+                "stream_type": "snapshot",
+            },
+            save=False,
+        )
+        engine.record_probe_result("pub-eng-down-71h", False, now=t_71h_ago, save=False)
+        engine.record_probe_result("pub-eng-down-73h", False, now=t_73h_ago, save=True)
+
+        pruned_ids = engine.prune_stale_cameras(now=now_dt, max_down_days=3.0)
+        self.assertIn("pub-eng-down-73h", pruned_ids)
+        self.assertNotIn("pub-eng-down-71h", pruned_ids)
+        self.assertIsNone(engine.get_camera("pub-eng-down-73h"))
+        kept_71 = engine.get_camera("pub-eng-down-71h")
+        self.assertIsNotNone(kept_71)
+        assert kept_71 is not None
+        self.assertTrue(kept_71["disabled"])
+        self.assertEqual(kept_71["feed_category"], "offline_disabled")
+
+        # Reload from disk confirms pruned camera is gone and kept camera persists with 0600 perms
+        reloaded = public_catalog_engine.PublicCatalogEngine(data_dir=self.data_dir)
+        self.assertIsNone(reloaded.get_camera("pub-eng-down-73h"))
+        self.assertIsNotNone(reloaded.get_camera("pub-eng-down-71h"))
+        self.assertEqual(stat.S_IMODE(os.stat(reloaded.catalog_file).st_mode), 0o600)
+
+    def test_improved_search_feed_category_filter_hides_disabled_and_counts(self) -> None:
+        # Overlay one curated Lisbon camera as offline_disabled + add custom multi-category extra cameras
+        extra = [
+            {
+                "id": "pub-pt-lisbon-senhora-monte",
+                "name": "Lisbon — Miradouro da Senhora do Monte",
+                "city": "Lisbon",
+                "country": "Portugal",
+                "region": "Portugal & Azores",
+                "provider": "Test Overlay",
+                "stream_url": "https://cam.example.org/overlay-lisbon-disabled.jpg",
+                "snapshot_url": "https://cam.example.org/overlay-lisbon-disabled.jpg",
+                "stream_type": "snapshot",
+                "transmitting": False,
+                "disabled": True,
+                "feed_category": "offline_disabled",
+            },
+            {
+                "id": "pub-extra-lisbon-live-on",
+                "name": "Lisbon Tagus River Steady HLS",
+                "city": "Lisbon",
+                "country": "Portugal",
+                "region": "Portugal & Azores",
+                "provider": "TagusLive",
+                "stream_url": "https://cam.example.org/tagus-steady/index.m3u8",
+                "snapshot_url": "https://cam.example.org/tagus-steady/thumb.jpg",
+                "stream_type": "hls",
+                "transmitting": True,
+                "disabled": False,
+                "recent_checks": [True, True],
+            },
+            {
+                "id": "pub-extra-lisbon-intermittent",
+                "name": "Lisbon Harbor Rolling Video",
+                "city": "Lisbon",
+                "country": "Portugal",
+                "region": "Portugal & Azores",
+                "provider": "TagusLive",
+                "stream_url": "https://cam.example.org/tagus-clip/cam.mp4",
+                "snapshot_url": "https://cam.example.org/tagus-clip/thumb.jpg",
+                "stream_type": "video",
+                "transmitting": True,
+                "disabled": False,
+            },
+        ]
+
+        # 1. Default search for "lisboa" (accent/alias-aware) hides disabled camera and returns accurate counts
+        res_default = public_cameras.search_public_cameras(
+            query="lisboa",
+            limit=50,
+            live_apis=False,
+            extra_cameras=extra,
+        )
+        ids_default = [c["id"] for c in res_default["cameras"]]
+        self.assertNotIn("pub-pt-lisbon-senhora-monte", ids_default, "Disabled camera must be hidden by default")
+        self.assertIn("pub-extra-lisbon-live-on", ids_default)
+        self.assertIn("pub-extra-lisbon-intermittent", ids_default)
+        self.assertTrue(all(c["feed_category"] != "offline_disabled" for c in res_default["cameras"]))
+
+        counts = res_default["feed_category_counts"]
+        self.assertEqual(set(counts.keys()), {"live_on", "live_intermittent", "static_refresh", "offline_disabled"})
+        self.assertGreaterEqual(counts["live_on"], 1)
+        self.assertGreaterEqual(counts["live_intermittent"], 1)
+        self.assertGreaterEqual(counts["offline_disabled"], 1)
+        self.assertEqual(
+            res_default["total"],
+            counts["live_on"] + counts["live_intermittent"] + counts["static_refresh"],
+        )
+
+        # 2. feed_category filters return strictly matching category
+        for target_cat in ("live_on", "live_intermittent", "static_refresh", "offline_disabled"):
+            filtered = public_cameras.search_public_cameras(
+                query="lisboa",
+                limit=50,
+                live_apis=False,
+                feed_category=target_cat,
+                extra_cameras=extra,
+            )
+            if target_cat == "offline_disabled":
+                self.assertIn("pub-pt-lisbon-senhora-monte", [c["id"] for c in filtered["cameras"]])
+            self.assertEqual(filtered["total"], counts[target_cat])
+            for cam in filtered["cameras"]:
+                self.assertEqual(cam["feed_category"], target_cat)
+
+        # 3. Multi-token search ranks exact all-token match first
+        multi = public_cameras.search_public_cameras(
+            query="lisbon tagus steady",
+            limit=20,
+            live_apis=False,
+            extra_cameras=extra,
+        )
+        self.assertGreaterEqual(multi["total"], 1)
+        self.assertEqual(multi["cameras"][0]["id"], "pub-extra-lisbon-live-on")
+
+    def test_refresh_endpoints_server_and_vercel_and_409_disabled_add(self) -> None:
+        import importlib.util
+
+        discovered = [
+            {
+                "id": "pub-api-live-1",
+                "name": "Madrid Plaza Live",
+                "city": "Madrid",
+                "country": "Spain",
+                "region": "Europe",
+                "provider": "OpenCam",
+                "stream_url": "https://cam.example.org/madrid/live.m3u8",
+                "snapshot_url": "https://cam.example.org/madrid/snap.jpg",
+                "stream_type": "hls",
+            },
+            {
+                "id": "pub-api-down-1",
+                "name": "Madrid Broken Cam",
+                "city": "Madrid",
+                "country": "Spain",
+                "region": "Europe",
+                "provider": "OpenCam",
+                "stream_url": "https://cam.example.org/madrid/broken.m3u8",
+                "snapshot_url": "https://cam.example.org/madrid/broken.jpg",
+                "stream_type": "hls",
+            },
+        ]
+
+        def _mock_probe(cam: dict) -> tuple[bool, float, str]:
+            if cam["id"] == "pub-api-down-1":
+                return False, 400.0, "http_503"
+            return True, 120.0, "ok"
+
+        # --- Part A: server.py in-process handler ---
+        srv_engine = public_catalog_engine.PublicCatalogEngine(
+            data_dir=self.data_dir,
+            discover_fn=lambda: list(discovered),
+            probe_fn=_mock_probe,
+            max_workers=2,
+        )
+        inproc_srv = _InProcessDashboardServer(
+            data_file=self.data_file,
+            catalog_engine=srv_engine,
+        )
+        try:
+            # 1. POST /api/public-cameras/refresh -> 202 Accepted
+            status, _, raw = _invoke_server_handler(
+                inproc_srv,
+                "POST",
+                "/api/public-cameras/refresh",
+                {"verify_sample": 10, "discover_apis": True},
+            )
+            self.assertEqual(status, 202)
+            srv_engine.wait_for_refresh(timeout=10.0)
+
+            # 2. GET /api/public-cameras/refresh/status -> 200 OK with completed counts
+            status, _, raw = _invoke_server_handler(inproc_srv, "GET", "/api/public-cameras/refresh/status")
+            self.assertEqual(status, 200)
+            st_data = json.loads(raw)
+            self.assertFalse(st_data["running"])
+            self.assertEqual(st_data["stage"], "done")
+            self.assertEqual(st_data["added"], 2)
+            self.assertEqual(st_data["checked"], 2)
+            self.assertEqual(st_data["disabled"], 1)
+
+            # 3. GET /api/public-cameras hides disabled by default and exposes them under offline_disabled
+            status, _, raw = _invoke_server_handler(
+                inproc_srv, "GET", "/api/public-cameras?q=madrid&live_apis=0"
+            )
+            self.assertEqual(status, 200)
+            pub_active = json.loads(raw)
+            self.assertIn("feed_category_counts", pub_active)
+            self.assertIn("refresh_status", pub_active)
+            self.assertNotIn("pub-api-down-1", [c["id"] for c in pub_active["cameras"]])
+            self.assertIn("pub-api-live-1", [c["id"] for c in pub_active["cameras"]])
+
+            status, _, raw = _invoke_server_handler(
+                inproc_srv, "GET", "/api/public-cameras?q=madrid&feed_category=offline_disabled&live_apis=0"
+            )
+            self.assertEqual(status, 200)
+            pub_off = json.loads(raw)
+            self.assertIn("pub-api-down-1", [c["id"] for c in pub_off["cameras"]])
+
+            # 4. POST /api/public-cameras/add rejects disabled camera with 409 camera_disabled (by id AND full payload)
+            status, _, raw = _invoke_server_handler(
+                inproc_srv, "POST", "/api/public-cameras/add", {"id": "pub-api-down-1"}
+            )
+            self.assertEqual(status, 409)
+            self.assertEqual(json.loads(raw)["error"], "camera_disabled")
+
+            status, _, raw = _invoke_server_handler(
+                inproc_srv,
+                "POST",
+                "/api/public-cameras/add",
+                {
+                    "id": "pub-api-down-1",
+                    "name": "Madrid Broken Cam",
+                    "stream_url": "https://cam.example.org/madrid/broken.m3u8",
+                    "disabled": True,
+                    "transmitting": False,
+                    "feed_category": "offline_disabled",
+                },
+            )
+            self.assertEqual(status, 409)
+            self.assertEqual(json.loads(raw)["error"], "camera_disabled")
+
+            # 5. Adding active camera preserves feed_category (with turn_on mocked to avoid network)
+            with mock.patch.object(
+                inproc_srv.camera_manager,
+                "turn_on",
+                side_effect=lambda cid, restart=False: inproc_srv.camera_manager.get_sanitized_camera(cid),
+            ):
+                status, _, raw = _invoke_server_handler(
+                    inproc_srv, "POST", "/api/public-cameras/add", {"id": "pub-api-live-1"}
+                )
+            self.assertEqual(status, 201)
+            added = json.loads(raw)
+            self.assertEqual(added["feed_category"], "live_on")
+            self.assertEqual(set(added["camera"].keys()), EXPECTED_API_CAMERA_KEYS)
+        finally:
+            inproc_srv.camera_manager.shutdown()
+
+        # --- Part B: Vercel api/index.py Cloud Mode refresh & status endpoints ---
+        api_path = CAM_DASHBOARD_DIR / "api" / "index.py"
+        spec = importlib.util.spec_from_file_location("camguard_vercel_api_refresh_test", api_path)
+        assert spec is not None and spec.loader is not None
+        cloud_api = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cloud_api)
+
+        cloud_engine = public_catalog_engine.PublicCatalogEngine(
+            data_dir=Path(self._tmpdir.name) / "cloud-data",
+            discover_fn=lambda: list(discovered),
+            probe_fn=_mock_probe,
+            max_workers=2,
+        )
+        with mock.patch.object(cloud_api, "_get_cloud_catalog_engine", return_value=cloud_engine):
+            status, _, raw = _invoke_vercel_handler(
+                cloud_api.handler,
+                "POST",
+                "/api/public-cameras/refresh",
+                body=json.dumps({"verify_sample": 10, "discover_apis": True}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 200)
+            cloud_ref = json.loads(raw)
+            self.assertEqual(cloud_ref["mode"], "cloud")
+            self.assertEqual(cloud_ref["stage"], "done")
+            self.assertEqual(cloud_ref["checked"], 2)
+            self.assertEqual(cloud_ref["disabled"], 1)
+            self.assertIn("feed_category_counts", cloud_ref)
+
+            status, _, raw = _invoke_vercel_handler(
+                cloud_api.handler, "GET", "/api/public-cameras/refresh/status"
+            )
+            self.assertEqual(status, 200)
+            cloud_st = json.loads(raw)
+            self.assertEqual(cloud_st["mode"], "cloud")
+            self.assertFalse(cloud_st["running"])
+            self.assertEqual(cloud_st["checked"], 2)
+
+            status, _, raw = _invoke_vercel_handler(
+                cloud_api.handler,
+                "GET",
+                "/api/public-cameras?q=madrid&feed_category=offline_disabled&live_apis=0",
+            )
+            self.assertEqual(status, 200)
+            cloud_off = json.loads(raw)
+            self.assertIn("pub-api-down-1", [c["id"] for c in cloud_off["cameras"]])
+            self.assertIn("refresh_status", cloud_off)
+
+    def test_dashboard_camera_worker_auto_disable_after_3_failures_preserves_auth_and_permission(self) -> None:
+        import urllib.error
+
+        self.assertEqual(camera_manager.MAX_CONSECUTIVE_FAILURES, 3)
+
+        store = storage.CameraStorage(data_file=self.data_file)
+        mgr = camera_manager.CameraManager(storage=store)
+        try:
+            # --- Case A: Non-transmitting camera (HTTP 503 x3) -> auto-disabled ---
+            rec_down = store.add_camera(
+                {
+                    "id": "cam-non-tx",
+                    "name": "Broken Public Snap",
+                    "stream_url": "https://cam.example.org/broken.jpg",
+                    "snapshot_url": "https://cam.example.org/broken.jpg",
+                    "stream_type": "snapshot",
+                    "is_public": True,
+                    "enabled": False,
+                }
+            )
+            down_id = rec_down["id"]
+
+            class _Failing503Opener:
+                def open(self, req: object, timeout: float = 6.0) -> object:
+                    raise urllib.error.HTTPError(
+                        "https://cam.example.org/broken.jpg", 503, "Service Unavailable", {}, None
+                    )
+
+            with (
+                mock.patch.object(camera_manager.CameraWorker, "RETRY_BACKOFF_INITIAL", 0.01),
+                mock.patch.object(camera_manager, "_build_http_opener", return_value=_Failing503Opener()),
+            ):
+                mgr.turn_on(down_id)
+                deadline = time.monotonic() + 4.0
+                cam_snap = None
+                while time.monotonic() < deadline:
+                    cam_snap = mgr.get_sanitized_camera(down_id)
+                    if cam_snap and cam_snap["state"] == "disabled":
+                        break
+                    time.sleep(0.02)
+
+            assert cam_snap is not None
+            self.assertEqual(cam_snap["state"], "disabled")
+            self.assertFalse(cam_snap["enabled"])
+            self.assertFalse(cam_snap["transmitting"])
+            self.assertEqual(cam_snap["disabled_reason"], "not_transmitting")
+            self.assertEqual(cam_snap["feed_category"], "offline_disabled")
+            self.assertEqual(cam_snap["consecutive_failures"], 3)
+            self.assertNotIn(down_id, mgr._workers, "Auto-disabled worker must be stopped and removed")
+
+            # Verify persisted on disk with 0600 permissions
+            persisted = storage.CameraStorage(data_file=self.data_file).get_camera(down_id)
+            assert persisted is not None
+            self.assertFalse(persisted["enabled"])
+            self.assertEqual(persisted["disabled_reason"], "not_transmitting")
+            self.assertEqual(stat.S_IMODE(os.stat(self.data_file).st_mode), 0o600)
+
+            # --- Case B: HTTP 401 -> auth_required (must NOT auto-disable) ---
+            rec_auth = store.add_camera(
+                {
+                    "id": "cam-auth-401",
+                    "name": "Locked Cam",
+                    "stream_url": "http://192.168.1.99/snap.jpg",
+                    "snapshot_url": "http://192.168.1.99/snap.jpg",
+                    "username": "admin",
+                    "password": "wrong",
+                    "requires_auth": True,
+                    "enabled": False,
+                }
+            )
+            auth_id = rec_auth["id"]
+
+            class _Auth401Opener:
+                def open(self, req: object, timeout: float = 6.0) -> object:
+                    raise urllib.error.HTTPError(
+                        "http://192.168.1.99/snap.jpg", 401, "Unauthorized", {}, None
+                    )
+
+            with (
+                mock.patch.object(camera_manager.CameraWorker, "RETRY_BACKOFF_INITIAL", 0.01),
+                mock.patch.object(camera_manager, "_build_http_opener", return_value=_Auth401Opener()),
+            ):
+                mgr.turn_on(auth_id)
+                deadline = time.monotonic() + 3.0
+                auth_snap = None
+                while time.monotonic() < deadline:
+                    auth_snap = mgr.get_sanitized_camera(auth_id)
+                    if auth_snap and auth_snap["state"] == "auth_required":
+                        break
+                    time.sleep(0.02)
+
+            assert auth_snap is not None
+            self.assertEqual(auth_snap["state"], "auth_required")
+            self.assertIsNone(auth_snap["disabled_reason"])
+
+            # --- Case C: Local AVFoundation OS denial -> permission_required (must NOT auto-disable) ---
+            rec_perm = store.add_camera(
+                {
+                    "id": "cam-local-perm",
+                    "name": "Local Mac Cam",
+                    "stream_url": "avfoundation://0",
+                    "enabled": False,
+                }
+            )
+            perm_id = rec_perm["id"]
+            mgr.ffmpeg_path = "/usr/bin/fake-ffmpeg"
+            mgr.has_ffmpeg = True
+
+            import io
+
+            class _FakeDenyProc:
+                def __init__(self) -> None:
+                    self.stdout = io.BytesIO(b"")
+                    self.stderr = io.BytesIO(b"AVCaptureDevice: not authorized for media type vide\n")
+
+                def poll(self) -> int:
+                    return 1
+
+                def terminate(self) -> None:
+                    return
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return 1
+
+                def kill(self) -> None:
+                    return
+
+            with mock.patch.object(camera_manager.subprocess, "Popen", return_value=_FakeDenyProc()):
+                mgr.set_permission(perm_id, granted=True, turn_on=True)
+                deadline = time.monotonic() + 3.0
+                perm_snap = None
+                while time.monotonic() < deadline:
+                    perm_snap = mgr.get_sanitized_camera(perm_id)
+                    if perm_snap and perm_snap["state"] == "permission_required" and perm_snap.get("error"):
+                        break
+                    time.sleep(0.02)
+
+            assert perm_snap is not None
+            self.assertEqual(perm_snap["state"], "permission_required")
+            self.assertFalse(perm_snap["permission_granted"])
+            self.assertIsNone(perm_snap["disabled_reason"])
+        finally:
+            mgr.shutdown()
 
 
 if __name__ == "__main__":

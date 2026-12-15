@@ -54,10 +54,135 @@ REGIONS: list[str] = [
 _GEO_REGIONS: list[str] = [r for r in REGIONS if r not in ("All", "Live Video", "Traffic")]
 _LIVE_VIDEO_TYPES: frozenset[str] = frozenset({"hls", "mjpeg", "video"})
 
+VALID_FEED_CATEGORIES: tuple[str, ...] = (
+    "live_on",
+    "live_intermittent",
+    "static_refresh",
+    "offline_disabled",
+)
+
+
+def _fallback_classify_feed_category(cam: dict[str, Any]) -> str:
+    """Pure-stdlib fallback matching `public_catalog_engine.classify_feed_category`."""
+    if not isinstance(cam, dict):
+        return "static_refresh"
+    if cam.get("disabled") is True or cam.get("transmitting") is False:
+        return "offline_disabled"
+    state = str(cam.get("state") or "").strip().lower()
+    if state == "disabled" or str(cam.get("disabled_reason") or "").strip().lower() == "not_transmitting":
+        return "offline_disabled"
+    st = str(cam.get("stream_type") or "snapshot").strip().lower()
+    if st == "snapshot":
+        return "static_refresh"
+    if st in ("hls", "mjpeg", "video", "rtsp", "local", "demo"):
+        if st == "video" or bool(cam.get("intermittent")):
+            return "live_intermittent"
+        recent = cam.get("recent_checks")
+        if isinstance(recent, list) and len(recent) > 0:
+            failures = sum(1 for item in recent if not bool(item))
+            if failures > 0:
+                return "live_intermittent"
+        try:
+            consec = int(cam.get("consecutive_failures") or 0)
+        except (TypeError, ValueError):
+            consec = 0
+        if consec > 0:
+            return "live_intermittent"
+        lat = cam.get("latency_ms")
+        if isinstance(lat, (int, float)) and lat >= 2500.0:
+            return "live_intermittent"
+        return "live_on"
+    return "static_refresh"
+
+
+try:
+    from public_catalog_engine import classify_feed_category  # type: ignore[import-not-found]
+except Exception:
+    classify_feed_category = _fallback_classify_feed_category
+
 
 def _is_live_video(cam: dict[str, Any]) -> bool:
     """Return True when a camera provides a continuous video livestream (HLS/MJPEG/MP4)."""
     return str(cam.get("stream_type") or "").strip().lower() in _LIVE_VIDEO_TYPES
+
+
+_COUNTRY_ALIASES: dict[str, str] = {
+    "united states": "usa us america american states",
+    "united kingdom": "uk gb great britain britain england wales scotland",
+    "portugal": "pt portuguese lusitania",
+    "spain": "es espana spanish",
+    "italy": "it italia italian",
+    "france": "fr french",
+    "germany": "de deutschland german",
+    "switzerland": "ch swiss schweiz suisse",
+    "austria": "at osterreich austrian",
+    "netherlands": "nl holland dutch",
+    "belgium": "be belgique belgian",
+    "czechia": "cz czech republic czech",
+    "poland": "pl polska polish",
+    "croatia": "hr hrvatska",
+    "norway": "no norge nordic",
+    "sweden": "se sverige nordic",
+    "finland": "fi suomi nordic",
+    "iceland": "is island nordic",
+    "lithuania": "lt lietuva baltic",
+    "luxembourg": "lu luxemburg benelux",
+    "canada": "ca canadian",
+    "brazil": "br brasil",
+    "chile": "cl andes",
+    "japan": "jp nippon",
+    "nepal": "np himalaya",
+    "hong kong": "hk china asia",
+    "singapore": "sg asia",
+    "united arab emirates": "uae dubai middle east",
+    "egypt": "eg africa middle east",
+    "israel": "il middle east",
+    "south africa": "za africa",
+    "australia": "au oz aussie",
+    "new zealand": "nz kiwi",
+    "antarctica": "south pole polar ice",
+}
+
+_FEED_CATEGORY_ALIASES: dict[str, str] = {
+    "live_on": "live_on live on online livestream video stream continuous active",
+    "live_intermittent": "live_intermittent live intermittent rolling clip video stream",
+    "static_refresh": "static_refresh static refresh refreshing snapshot image still photo",
+    "offline_disabled": "offline_disabled offline disabled down unavailable",
+}
+
+_STREAM_TYPE_ALIASES: dict[str, str] = {
+    "hls": "hls m3u8 live video livestream stream",
+    "mjpeg": "mjpeg mjpg live video livestream stream",
+    "video": "video mp4 clip live intermittent stream",
+    "snapshot": "snapshot jpg jpeg png static refresh image still",
+}
+
+_MODIFIER_TOKENS: frozenset[str] = frozenset({
+    "live",
+    "online",
+    "on",
+    "intermittent",
+    "static",
+    "refresh",
+    "refreshing",
+    "offline",
+    "disabled",
+    "hls",
+    "mjpeg",
+    "video",
+    "mp4",
+    "snapshot",
+    "stream",
+    "livestream",
+    "cam",
+    "cams",
+    "camera",
+    "cameras",
+    "webcam",
+    "webcams",
+    "feed",
+    "feeds",
+})
 
 _USER_AGENT = "CamGuard-NVR/1.0 (+public-open-data-viewer)"
 _SSL_CONTEXT = ssl.create_default_context()
@@ -4147,39 +4272,152 @@ _CURATED_RAW: list[dict[str, Any]] = [
 ]
 
 
+_HEALTH_OVERLAY_FIELDS: tuple[str, ...] = (
+    "transmitting",
+    "disabled",
+    "last_checked_at",
+    "last_seen_ok",
+    "first_failed_at",
+    "consecutive_failures",
+    "recent_checks",
+    "latency_ms",
+    "intermittent",
+)
+
+
+def _ensure_health_fields(cam: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of `cam` populated with canonical health fields & `feed_category`."""
+    rec = dict(cam)
+    disabled_raw = rec.get("disabled")
+    transmitting_raw = rec.get("transmitting")
+    if disabled_raw is True or transmitting_raw is False:
+        rec["disabled"] = True
+        rec["transmitting"] = False
+    else:
+        rec["disabled"] = False
+        rec["transmitting"] = True
+
+    rec.setdefault("last_checked_at", None)
+    rec.setdefault("last_seen_ok", None)
+    rec.setdefault("first_failed_at", None)
+    try:
+        rec["consecutive_failures"] = max(0, int(rec.get("consecutive_failures") or 0))
+    except (TypeError, ValueError):
+        rec["consecutive_failures"] = 0
+    rec.setdefault("latency_ms", None)
+    rec["feed_category"] = classify_feed_category(rec)
+    return rec
+
+
+def _merge_health_overlay(base_cam: dict[str, Any], overlay: dict[str, Any] | None) -> dict[str, Any]:
+    """Overlay persisted health/classification state onto a catalog or live-API camera."""
+    merged = dict(base_cam)
+    if isinstance(overlay, dict):
+        for key in _HEALTH_OVERLAY_FIELDS:
+            if key in overlay:
+                merged[key] = overlay[key]
+        if overlay.get("_tags") and not merged.get("_tags"):
+            merged["_tags"] = overlay["_tags"]
+    return _ensure_health_fields(merged)
+
+
 def _public_record(cam: dict[str, Any]) -> dict[str, Any]:
     """Return a clean public-facing camera dictionary without internal keys."""
+    enriched = _ensure_health_fields(cam)
     return {
-        "id": cam["id"],
-        "name": cam["name"],
-        "city": cam["city"],
-        "country": cam["country"],
-        "region": cam["region"],
-        "category": cam.get("category", "scenic"),
-        "provider": cam["provider"],
-        "stream_url": cam["stream_url"],
-        "snapshot_url": cam["snapshot_url"],
-        "stream_type": cam["stream_type"],
-        "attribution": cam["attribution"],
+        "id": enriched["id"],
+        "name": enriched["name"],
+        "city": enriched.get("city", ""),
+        "country": enriched.get("country", ""),
+        "region": enriched.get("region", "Europe"),
+        "category": enriched.get("category", "scenic"),
+        "provider": enriched.get("provider", "Public Webcam"),
+        "stream_url": enriched["stream_url"],
+        "snapshot_url": enriched.get("snapshot_url") or enriched["stream_url"],
+        "stream_type": enriched.get("stream_type", "snapshot"),
+        "attribution": enriched.get("attribution", "Official public webcam"),
         "is_public": True,
+        "feed_category": enriched["feed_category"],
+        "transmitting": bool(enriched["transmitting"]),
+        "disabled": bool(enriched["disabled"]),
+        "last_checked_at": enriched.get("last_checked_at"),
+        "last_seen_ok": enriched.get("last_seen_ok"),
+        "first_failed_at": enriched.get("first_failed_at"),
+        "consecutive_failures": int(enriched.get("consecutive_failures") or 0),
+        "latency_ms": enriched.get("latency_ms"),
+    }
+
+
+def _search_fields(cam: dict[str, Any]) -> dict[str, Any]:
+    """Compute normalized searchable fields and alias sets for weighted relevance matching."""
+    city_norm = _normalize_text(cam.get("city", ""))
+    country_norm = _normalize_text(cam.get("country", ""))
+    region_norm = _normalize_text(cam.get("region", ""))
+    name_norm = _normalize_text(cam.get("name", ""))
+    provider_norm = _normalize_text(cam.get("provider", ""))
+    category_norm = _normalize_text(cam.get("category", ""))
+    stream_type_norm = _normalize_text(cam.get("stream_type", "snapshot"))
+    feed_cat_norm = _normalize_text(cam.get("feed_category") or classify_feed_category(cam))
+    tags_norm = _normalize_text(cam.get("_tags", ""))
+
+    city_syn = _normalize_text(_SEARCH_SYNONYMS.get(city_norm, ""))
+    country_syn = _normalize_text(_COUNTRY_ALIASES.get(country_norm, ""))
+    feed_syn = _normalize_text(_FEED_CATEGORY_ALIASES.get(feed_cat_norm, ""))
+    stream_syn = _normalize_text(_STREAM_TYPE_ALIASES.get(stream_type_norm, ""))
+
+    # For offline_disabled cameras, avoid matching generic "live" from stream_type aliases
+    if feed_cat_norm == "offline_disabled":
+        stream_syn = stream_type_norm
+
+    haystack = _normalize_text(
+        " ".join(
+            p
+            for p in (
+                name_norm,
+                city_norm,
+                country_norm,
+                region_norm,
+                category_norm,
+                provider_norm,
+                feed_cat_norm,
+                stream_type_norm,
+                tags_norm,
+                city_syn,
+                country_syn,
+                feed_syn,
+                stream_syn,
+            )
+            if p
+        )
+    )
+    haystack_words = set(re.split(r"[\s,/+-_()—–-]+", haystack)) - {""}
+    city_words = set(re.split(r"[\s,/+-]+", f"{city_norm} {city_syn}".strip())) - {""}
+    country_words = set(re.split(r"[\s,/+-]+", f"{country_norm} {country_syn}".strip())) - {""}
+    name_words = set(re.split(r"[\s,/+-_()—–-]+", name_norm)) - {""}
+    provider_words = set(re.split(r"[\s,/+-_()—–-]+", f"{provider_norm} {region_norm} {category_norm}")) - {""}
+
+    return {
+        "city": city_norm,
+        "country": country_norm,
+        "region": region_norm,
+        "name": name_norm,
+        "provider": provider_norm,
+        "category": category_norm,
+        "feed_category": feed_cat_norm,
+        "stream_type": stream_type_norm,
+        "city_syn": city_syn,
+        "country_syn": country_syn,
+        "haystack": haystack,
+        "haystack_words": haystack_words,
+        "city_words": city_words,
+        "country_words": country_words,
+        "name_words": name_words,
+        "provider_words": provider_words,
     }
 
 
 def _search_haystack(cam: dict[str, Any]) -> str:
-    city_norm = _normalize_text(cam.get("city", ""))
-    extra_syn = _SEARCH_SYNONYMS.get(city_norm, "")
-    parts = [
-        cam.get("name", ""),
-        cam.get("city", ""),
-        cam.get("country", ""),
-        cam.get("region", ""),
-        cam.get("category", ""),
-        cam.get("provider", ""),
-        cam.get("stream_type", ""),
-        cam.get("_tags", ""),
-        extra_syn,
-    ]
-    return _normalize_text(" ".join(p for p in parts if p))
+    return str(_search_fields(cam)["haystack"])
 
 
 # ---------------------------------------------------------------------------
@@ -5420,6 +5658,76 @@ def list_regions() -> list[str]:
     return list(REGIONS)
 
 
+def get_curated_cameras() -> list[dict[str, Any]]:
+    """Return copies of the curated verified camera entries with canonical health/category fields."""
+    return [_ensure_health_fields(c) for c in _CURATED_RAW]
+
+
+def discover_all_public_cameras(
+    include_live_apis: bool = True,
+    max_workers: int = 12,
+    timeout_budget: float | None = None,
+) -> list[dict[str, Any]]:
+    """Discover public cameras across curated entries and all 25 keyless open-data APIs.
+
+    Deduplicates strictly by `id` and normalized `stream_url`.
+    """
+    discovered: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_urls: set[str] = set()
+
+    def _add(cam: dict[str, Any]) -> None:
+        cid = str(cam.get("id") or "").strip()
+        url_key = str(cam.get("stream_url") or "").strip().lower()
+        if not cid or not url_key or cid in seen_ids or url_key in seen_urls:
+            return
+        seen_ids.add(cid)
+        seen_urls.add(url_key)
+        discovered.append(_ensure_health_fields(cam))
+
+    for c in _CURATED_RAW:
+        _add(c)
+
+    if include_live_apis:
+        plan: list[tuple[str, Any, float]] = [
+            (key, fn, ttl) for key, (fn, ttl) in _ALL_LIVE_REGISTRY.items()
+        ]
+        if _is_windy_configured():
+            plan.append(("windy_v3", lambda: _fetch_windy_v3(""), _CACHE_TTL_SECONDS))
+
+        if plan:
+            workers = max(1, min(int(max_workers), len(plan)))
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+            timed_out = False
+            try:
+                fut_map = {
+                    pool.submit(_cached_fetch, src_name, fn, ttl=ttl): src_name
+                    for src_name, fn, ttl in plan
+                }
+                by_source: dict[str, list[dict[str, Any]]] = {}
+                try:
+                    for fut in concurrent.futures.as_completed(fut_map, timeout=timeout_budget):
+                        src_name = fut_map[fut]
+                        try:
+                            cams, ok = fut.result()
+                            if ok:
+                                by_source[src_name] = cams
+                        except Exception:
+                            pass
+                except concurrent.futures.TimeoutError:
+                    timed_out = True
+                    for fut in fut_map:
+                        fut.cancel()
+
+                for src_name, _, _ in plan:
+                    for cam in by_source.get(src_name, ()):
+                        _add(cam)
+            finally:
+                pool.shutdown(wait=not timed_out, cancel_futures=True)
+
+    return discovered
+
+
 _LIVE_VIDEO_API_KEYS: tuple[str, ...] = (
     "tfl_london",
     "caltrans_ca",
@@ -5458,36 +5766,56 @@ _ALL_LIVE_REGISTRY: dict[str, tuple[Any, float]] = {
 }
 
 
+def _normalize_feed_category_filter(feed_category: str) -> str:
+    fc = _normalize_text(feed_category).replace(" ", "_").replace("-", "_")
+    if fc in ("", "all", "all_active", "active"):
+        return ""
+    if fc in ("live_on", "live_feed_on", "live_online", "online"):
+        return "live_on"
+    if fc in ("live_intermittent", "intermittent", "live_feed_intermittent"):
+        return "live_intermittent"
+    if fc in ("static_refresh", "static", "static_refreshing", "snapshot"):
+        return "static_refresh"
+    if fc in ("offline_disabled", "offline", "disabled"):
+        return "offline_disabled"
+    return fc
+
+
 def _select_live_sources(
     region_norm: str,
     query_norm: str,
     *,
     live_only: bool = False,
+    feed_category: str = "",
 ) -> list[tuple[str, Any, float]]:
-    """Pick relevant live open-data APIs based on region, query, and live_only flag."""
+    """Pick relevant live open-data APIs based on region, query, live_only, and feed_category."""
     chosen_keys: list[str] = []
 
     def add(key: str) -> None:
         if key in _ALL_LIVE_REGISTRY and key not in chosen_keys:
             chosen_keys.append(key)
 
-    want_live_only = bool(live_only) or region_norm == "live video"
+    if feed_category == "offline_disabled":
+        # Disabled cameras live in persisted catalog / extra_cameras; skip live API fanout
+        return []
+
+    want_live_only = bool(live_only) or region_norm == "live video" or feed_category in ("live_on", "live_intermittent")
     eff_region = "" if region_norm in ("all", "live video") else region_norm
     want_all = not eff_region
     want_traffic = eff_region == "traffic"
 
     if want_live_only:
-        # Fast path: only query open-data APIs that deliver continuous video (HLS / live MP4)
         if eff_region == "europe":
             add("tfl_london")
         elif eff_region == "north america":
             for k in ("caltrans_ca", "nevada_roads_us", "louisiana_511_us", "iowa_dot", "deldot_de"):
                 add(k)
         elif want_all or want_traffic:
+            if feed_category == "live_intermittent":
+                add("tfl_london")
             for k in _LIVE_VIDEO_API_KEYS:
                 add(k)
     elif want_all and not query_norm:
-        # Prioritize live-video APIs alongside a diverse worldwide mix
         for k in (
             "tfl_london",
             "caltrans_ca",
@@ -5564,7 +5892,6 @@ def _select_live_sources(
     elif eff_region == "africa & middle east":
         add("za_sanral_itraffic")
 
-    # Query-aware routing (activates matching regional APIs even under "All")
     if query_norm:
         query_routing: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
             (("london", "uk", "england", "britain", "tfl"), ("tfl_london",)),
@@ -5574,6 +5901,7 @@ def _select_live_sources(
             (("lithuania", "vilnius", "kaunas", "klaipeda", "lietuva"), ("eismoinfo_lt",)),
             (("luxembourg", "luxemburg", "cita"), ("cita_lu",)),
             (("italy", "italia", "brenner", "bolzano", "trento", "verona", "a22"), ("opendatahub_a22_it",)),
+            (("usa", "us", "united states", "america"), ("caltrans_ca", "nevada_roads_us", "louisiana_511_us", "iowa_dot", "deldot_de", "seattle_sdot", "austin_tx")),
             (("california", "san francisco", "los angeles", "san diego", "sacramento", "oakland", "caltrans", "bay area", "hollywood", "orange county", "eureka", "fresno", "san luis obispo", "salinas", "stockton", "san bernardino", "sf", "la"), ("caltrans_ca",)),
             (("austin", "texas", "tx"), ("austin_tx",)),
             (("seattle", "washington", "wa", "tacoma", "bellevue", "spokane"), ("seattle_sdot",)),
@@ -5592,7 +5920,7 @@ def _select_live_sources(
             (("sydney", "australia", "nsw", "wollongong", "newcastle"), ("au_nsw_livetraffic",)),
             (("new zealand", "nz", "auckland", "wellington", "christchurch", "queenstown", "nzta"), ("nz_nzta",)),
             (("south africa", "cape town", "johannesburg", "pretoria", "durban", "gqeberha", "sanral", "africa"), ("za_sanral_itraffic",)),
-            (("hls", "live", "video", "mp4", "stream", "livestream"), _LIVE_VIDEO_API_KEYS),
+            (("hls", "live", "video", "mp4", "stream", "livestream", "intermittent"), _LIVE_VIDEO_API_KEYS),
             (("traffic", "highway", "motorway"), ("tfl_london", "caltrans_ca", "nevada_roads_us", "louisiana_511_us", "iowa_dot", "deldot_de", "digitraffic_fi", "austin_tx", "seattle_sdot", "ontario_511_ca", "hk_td", "au_nsw_livetraffic", "nz_nzta")),
         ]
         query_token_set = set(re.split(r"[\s,/+-]+", query_norm))
@@ -5603,7 +5931,6 @@ def _select_live_sources(
                 for k in api_keys:
                     if not want_live_only or k in _LIVE_VIDEO_API_KEYS:
                         add(k)
-        # If query didn't match a specific country/city hint under "All", include core fast APIs
         if want_all and not matched_hint:
             fallback_keys = (
                 _LIVE_VIDEO_API_KEYS
@@ -5622,9 +5949,8 @@ def _select_live_sources(
     return selected
 
 
-def _matches_filter(
+def _matches_region_and_live(
     cam: dict[str, Any],
-    query_tokens: list[str],
     region_norm: str,
     *,
     live_only: bool = False,
@@ -5637,38 +5963,143 @@ def _matches_filter(
                 return False
         elif _normalize_text(cam.get("region", "")) != region_norm:
             return False
+    return True
+
+
+def _token_matches_fields(tok: str, fields: dict[str, Any]) -> bool:
+    """Return True if `tok` matches as a word, prefix, or substring in `fields`."""
+    if not tok:
+        return False
+    if tok in fields["haystack_words"]:
+        return True
+    # Avoid spurious 1-2 char substring matches inside unrelated words (e.g. "uk" in "fukuoka")
+    if len(tok) <= 2:
+        return any(w == tok for w in fields["haystack_words"])
+    return tok in fields["haystack"]
+
+
+def _score_query_match(
+    cam: dict[str, Any],
+    query_norm: str,
+    query_tokens: list[str],
+) -> tuple[int, int, tuple[int, int, int, int, int]]:
+    """Evaluate tokenized multi-word relevance score.
+
+    Ranking hierarchy:
+      exact city/country > prefix > all-tokens match > partial token match.
+
+    Returns:
+      `(matched_count, matched_non_mod_count, sort_key_tuple)`
+    """
+    fields = _search_fields(cam)
+    city = fields["city"]
+    country = fields["country"]
+    name = fields["name"]
+    city_words = fields["city_words"]
+    country_words = fields["country_words"]
+    name_words = fields["name_words"]
+    provider_words = fields["provider_words"]
+    haystack_words = fields["haystack_words"]
+
+    matched_count = 0
+    matched_non_mod_count = 0
+    score = 0
+
+    # Exact full-query city or country match (including bilingual aliases)
+    if query_norm:
+        if city == query_norm or query_norm in city_words:
+            score += 300
+        elif country == query_norm or query_norm in country_words:
+            score += 220
+
+    for tok in query_tokens:
+        if not _token_matches_fields(tok, fields):
+            continue
+        matched_count += 1
+        if tok not in _MODIFIER_TOKENS:
+            matched_non_mod_count += 1
+
+        # Weighted per-field scoring: exact city/country > prefix > word > substring
+        if tok == city or tok in city_words:
+            score += 130
+        elif city.startswith(tok) or any(w.startswith(tok) for w in city_words):
+            score += 80
+        elif len(tok) >= 3 and tok in city:
+            score += 45
+
+        if tok == country or tok in country_words:
+            score += 105
+        elif country.startswith(tok) or any(w.startswith(tok) for w in country_words):
+            score += 65
+
+        if tok in name_words:
+            score += 55
+        elif name.startswith(tok) or any(w.startswith(tok) for w in name_words):
+            score += 40
+        elif len(tok) >= 3 and tok in name:
+            score += 25
+
+        if tok in provider_words or any(w.startswith(tok) for w in provider_words):
+            score += 35
+
+        if tok == fields["feed_category"] or tok == fields["stream_type"]:
+            score += 50
+        elif tok in haystack_words:
+            score += 20
+        else:
+            score += 10
+
+    all_matched = 1 if (query_tokens and matched_count == len(query_tokens)) else 0
+    if all_matched:
+        score += 500
+    else:
+        score += matched_non_mod_count * 90 + matched_count * 25
+
+    feed_cat = fields["feed_category"]
+    feed_priority = {
+        "live_on": 3,
+        "live_intermittent": 2,
+        "static_refresh": 1,
+        "offline_disabled": 0,
+    }.get(feed_cat, 1)
+
+    if feed_cat == "live_on":
+        score += 35
+    elif feed_cat == "live_intermittent":
+        score += 20
+    elif feed_cat == "static_refresh":
+        score += 5
+    else:
+        score -= 50
+
+    is_curated = 1 if cam.get("_curated") else 0
+    if is_curated:
+        score += 25
+
+    sort_key = (all_matched, matched_non_mod_count, score, feed_priority, is_curated)
+    return matched_count, matched_non_mod_count, sort_key
+
+
+def _matches_filter(
+    cam: dict[str, Any],
+    query_tokens: list[str],
+    region_norm: str,
+    *,
+    live_only: bool = False,
+) -> bool:
+    """Backwards-compatible filter helper."""
+    if not _matches_region_and_live(cam, region_norm, live_only=live_only):
+        return False
     if not query_tokens:
         return True
-    haystack = _search_haystack(cam)
-    return all(tok in haystack for tok in query_tokens)
+    fields = _search_fields(cam)
+    return all(_token_matches_fields(tok, fields) for tok in query_tokens)
 
 
-def _relevance_score(cam: dict[str, Any], query_norm: str, query_tokens: list[str]) -> tuple[int, int, int]:
-    """Higher tuple = better search match (prioritizes live video streams)."""
-    city_norm = _normalize_text(cam.get("city", ""))
-    country_norm = _normalize_text(cam.get("country", ""))
-    name_norm = _normalize_text(cam.get("name", ""))
-    score = 0
-    if city_norm == query_norm:
-        score += 120
-    elif country_norm == query_norm:
-        score += 90
-    else:
-        for tok in query_tokens:
-            if tok == city_norm or city_norm.startswith(tok):
-                score += 55
-            elif tok in city_norm:
-                score += 35
-            if tok == country_norm or country_norm.startswith(tok):
-                score += 45
-            if tok in name_norm:
-                score += 20
-    if cam.get("_curated"):
-        score += 30
-    is_live = _is_live_video(cam)
-    if is_live:
-        score += 25
-    return (score, 1 if is_live else 0, 1 if cam.get("_curated") else 0)
+def _relevance_score(cam: dict[str, Any], query_norm: str, query_tokens: list[str]) -> tuple[int, int, int, int, int]:
+    """Higher tuple = better search match (exact city/country > prefix > all-tokens > partial)."""
+    _, _, sort_key = _score_query_match(cam, query_norm, query_tokens)
+    return sort_key
 
 
 def _interleave_diverse(
@@ -5694,30 +6125,58 @@ def _interleave_diverse(
     return out
 
 
+def _is_camera_visible(
+    cam: dict[str, Any],
+    *,
+    feed_cat_filter: str,
+    include_disabled: bool,
+) -> bool:
+    fc = cam.get("feed_category") or classify_feed_category(cam)
+    is_off = bool(cam.get("disabled")) or (cam.get("transmitting") is False) or fc == "offline_disabled"
+    if feed_cat_filter == "offline_disabled":
+        return is_off
+    if feed_cat_filter in ("live_on", "live_intermittent", "static_refresh"):
+        return (not is_off) and (fc == feed_cat_filter)
+    if feed_cat_filter:
+        return fc == feed_cat_filter
+    if not include_disabled and is_off:
+        return False
+    return True
+
+
 def search_public_cameras(
     query: str = "",
     region: str = "",
     limit: int = 60,
     live_apis: bool = True,
     live_only: bool = False,
+    feed_category: str = "",
+    include_disabled: bool = False,
+    extra_cameras: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Search curated verified public cameras + live free open-data camera APIs.
+    """Search curated verified public cameras + live free open-data APIs + persisted catalog.
 
     Args:
-        query: Accent-insensitive, case-insensitive search string matching
-            across name, city, country, region, category, provider, and aliases.
+        query: Tokenized, accent-insensitive, alias-aware search across name, city,
+            country, region, provider, category, feed_category, and stream_type.
         region: Optional region name from `list_regions()` ("" or "All" for all,
             "Live Video" for continuous HLS/MJPEG/MP4 livestreams only,
             "Traffic" for official traffic cameras worldwide).
         limit: Maximum number of cameras returned (default 60, clamped to 1..200).
-        live_apis: Whether to also query live open-data government APIs
-            (cached in memory with short timeouts; defaults to True).
+        live_apis: Whether to also query live open-data government APIs.
         live_only: When True (or when region is "Live Video"), restrict results
             strictly to continuous live video streams (hls/mjpeg/video).
+        feed_category: Optional feed category filter:
+            `"live_on" | "live_intermittent" | "static_refresh" | "offline_disabled" | ""`.
+        include_disabled: When False (default) and `feed_category != "offline_disabled"`,
+            hides disabled/non-transmitting cameras so users only see working feeds.
+        extra_cameras: Optional list of cameras (e.g. from `PublicCatalogEngine.get_merged_cameras()`)
+            whose health status overlays matching curated/API entries and whose newly discovered
+            cameras are included in search results.
 
     Returns:
         Dictionary with `cameras`, `regions`, `total`, `live_video_count`,
-        `sources`, and `windy_configured`.
+        `feed_category_counts`, `sources`, and `windy_configured`.
     """
     try:
         clamped_limit = max(1, min(200, int(limit)))
@@ -5727,17 +6186,20 @@ def search_public_cameras(
     query_norm = _normalize_text(query)
     query_tokens = [tok for tok in re.split(r"[\s,/+-]+", query_norm) if tok]
     region_norm = _normalize_text(region)
+    feed_cat_filter = _normalize_feed_category_filter(feed_category)
     effective_live_only = bool(live_only) or region_norm == "live video"
-    if region_norm in ("all", "live video"):
-        effective_region = ""
-    else:
-        effective_region = region_norm
+    effective_region = "" if region_norm in ("all", "live video") else region_norm
 
     active_sources: list[str] = ["curated_verified"]
     live_cameras: list[dict[str, Any]] = []
 
     if live_apis:
-        plan = _select_live_sources(region_norm, query_norm, live_only=effective_live_only)
+        plan = _select_live_sources(
+            region_norm,
+            query_norm,
+            live_only=effective_live_only,
+            feed_category=feed_cat_filter,
+        )
         if plan:
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(14, len(plan))) as pool:
                 fut_map = {
@@ -5758,18 +6220,52 @@ def search_public_cameras(
                         active_sources.append(src_name)
                         live_cameras.extend(cams)
 
-    # Deduplicate across curated + live APIs by ID and normalized stream_url
-    seen_ids: set[str] = set()
-    seen_urls: set[str] = set()
-    matched_raw: list[dict[str, Any]] = []
+    # Index extra_cameras for fast health-state overlay AND additional discovered cameras
+    extra_by_id: dict[str, dict[str, Any]] = {}
+    extra_by_url: dict[str, dict[str, Any]] = {}
+    extra_list: list[dict[str, Any]] = []
+    if extra_cameras:
+        active_sources.append("persisted_catalog")
+        for item in extra_cameras:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("id") or "").strip()
+            surl = str(item.get("stream_url") or "").strip()
+            if not cid or not surl:
+                continue
+            norm_item = _ensure_health_fields(item)
+            extra_by_id[cid] = norm_item
+            extra_by_url[surl.lower()] = norm_item
+            extra_list.append(norm_item)
 
-    curated_live = [c for c in _CURATED_RAW if _is_live_video(c)]
-    curated_snap = [c for c in _CURATED_RAW if not _is_live_video(c)]
-    api_live = [c for c in live_cameras if _is_live_video(c)]
-    api_snap = [c for c in live_cameras if not _is_live_video(c)]
+    def _apply_overlay(cam: dict[str, Any]) -> dict[str, Any]:
+        cid = str(cam.get("id") or "").strip()
+        url_key = str(cam.get("stream_url") or "").strip().lower()
+        overlay = extra_by_id.get(cid) or extra_by_url.get(url_key)
+        return _merge_health_overlay(cam, overlay)
+
+    curated_enriched = [_apply_overlay(c) for c in _CURATED_RAW]
+    live_enriched = [_apply_overlay(c) for c in live_cameras]
+
+    # Separate extra_list into newly discovered cameras not already in curated/live
+    known_ids = {c["id"] for c in curated_enriched} | {c["id"] for c in live_enriched}
+    known_urls = {c["stream_url"].strip().lower() for c in curated_enriched} | {
+        c["stream_url"].strip().lower() for c in live_enriched
+    }
+    extra_only = [
+        c
+        for c in extra_list
+        if c["id"] not in known_ids and c["stream_url"].strip().lower() not in known_urls
+    ]
+
+    api_plus_extra = live_enriched + extra_only
+
+    curated_live = [c for c in curated_enriched if _is_live_video(c)]
+    curated_snap = [c for c in curated_enriched if not _is_live_video(c)]
+    api_live = [c for c in api_plus_extra if _is_live_video(c)]
+    api_snap = [c for c in api_plus_extra if not _is_live_video(c)]
 
     if not query_tokens and not effective_region:
-        # Prioritize continuous live video streams above static snapshots, diversified globally
         curated_live_diverse = _interleave_diverse(
             curated_live,
             key_fn=lambda c: (c["region"], c["provider"]),
@@ -5823,17 +6319,21 @@ def search_public_cameras(
         )
         candidates = curated_live_tr + api_live_tr + curated_snap_tr + api_snap_tr
     elif not query_tokens:
-        # Specific geographic region browse: live video first, then diverse curated & API snapshots
         curated_live_reg = _interleave_diverse(curated_live, key_fn=lambda c: (c["country"], c["provider"]))
         api_live_reg = _interleave_diverse(api_live, key_fn=lambda c: (c["country"], c["provider"]))
         curated_snap_reg = _interleave_diverse(curated_snap, key_fn=lambda c: (c["country"], c.get("category", "scenic")))
         api_snap_reg = _interleave_diverse(api_snap, key_fn=lambda c: c["country"])
         candidates = curated_live_reg + api_live_reg + curated_snap_reg + api_snap_reg
     else:
-        candidates = list(_CURATED_RAW) + live_cameras
+        candidates = curated_enriched + api_plus_extra
+
+    # Deduplicate across curated + live APIs + persisted catalog by ID and normalized stream_url
+    seen_ids: set[str] = set()
+    seen_urls: set[str] = set()
+    scoped: list[dict[str, Any]] = []
 
     for cam in candidates:
-        if not _matches_filter(cam, query_tokens, effective_region, live_only=effective_live_only):
+        if not _matches_region_and_live(cam, effective_region, live_only=effective_live_only):
             continue
         cid = cam["id"]
         url_key = cam["stream_url"].strip().lower()
@@ -5841,13 +6341,73 @@ def search_public_cameras(
             continue
         seen_ids.add(cid)
         seen_urls.add(url_key)
-        matched_raw.append(cam)
+        scoped.append(cam)
 
+    # Apply tokenized multi-word accent-insensitive query matching with weighted relevance
     if query_tokens:
-        matched_raw.sort(
-            key=lambda c: _relevance_score(c, query_norm, query_tokens),
-            reverse=True,
+        scored_items: list[tuple[dict[str, Any], int, int, tuple[int, int, int, int, int]]] = []
+        for cam in scoped:
+            m_cnt, m_non_mod, sk = _score_query_match(cam, query_norm, query_tokens)
+            if m_cnt > 0:
+                scored_items.append((cam, m_cnt, m_non_mod, sk))
+
+        total_tokens = len(query_tokens)
+        non_mod_tokens = [t for t in query_tokens if t not in _MODIFIER_TOKENS]
+
+        tier1 = [item for item in scored_items if item[1] == total_tokens]
+        tier1_has_visible = any(
+            _is_camera_visible(item[0], feed_cat_filter=feed_cat_filter, include_disabled=include_disabled)
+            for item in tier1
         )
+
+        if tier1 and tier1_has_visible:
+            selected_scored = tier1
+        elif total_tokens >= 2:
+            if non_mod_tokens:
+                # Tier 2a: cameras matching all non-modifier tokens (e.g. "lisboa live" -> Lisbon cams)
+                tier2a = [item for item in scored_items if item[2] == len(non_mod_tokens)]
+                if tier2a:
+                    selected_scored = tier2a
+                elif len(non_mod_tokens) >= 2:
+                    # Tier 2b: partial match on at least one non-modifier token
+                    selected_scored = [item for item in scored_items if item[2] >= 1]
+                else:
+                    selected_scored = tier1
+            else:
+                # All tokens were modifiers (e.g. "static intermittent")
+                selected_scored = [item for item in scored_items if item[1] >= 1]
+        else:
+            selected_scored = tier1
+
+        selected_scored.sort(key=lambda item: item[3], reverse=True)
+        query_matched = [item[0] for item in selected_scored]
+    else:
+        # In browse mode, keep active feeds ahead of offline_disabled while preserving diversity
+        active_order = [c for c in scoped if c["feed_category"] != "offline_disabled"]
+        offline_order = [c for c in scoped if c["feed_category"] == "offline_disabled"]
+        query_matched = active_order + offline_order
+
+    # Compute feed_category_counts across query + region matched set BEFORE category/disabled hiding
+    feed_category_counts: dict[str, int] = {
+        "live_on": 0,
+        "live_intermittent": 0,
+        "static_refresh": 0,
+        "offline_disabled": 0,
+    }
+    for cam in query_matched:
+        fc = cam.get("feed_category") or classify_feed_category(cam)
+        if fc in feed_category_counts:
+            feed_category_counts[fc] += 1
+
+    matched_raw = [
+        cam
+        for cam in query_matched
+        if _is_camera_visible(
+            cam,
+            feed_cat_filter=feed_cat_filter,
+            include_disabled=include_disabled,
+        )
+    ]
 
     live_video_count = sum(1 for c in matched_raw if _is_live_video(c))
     matched_public = [_public_record(c) for c in matched_raw[:clamped_limit]]
@@ -5856,22 +6416,39 @@ def search_public_cameras(
         "regions": list_regions(),
         "total": len(matched_raw),
         "live_video_count": live_video_count,
+        "feed_category_counts": feed_category_counts,
         "sources": active_sources,
         "windy_configured": _is_windy_configured(),
     }
 
 
-def get_public_camera(camera_id: str) -> dict[str, Any] | None:
-    """Look up a single public camera by ID from the curated catalog or cached live feeds."""
+def get_public_camera(
+    camera_id: str,
+    *,
+    extra_cameras: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Look up a single public camera by ID from persisted catalog, curated catalog, or cached live feeds."""
     target = str(camera_id or "").strip()
     if not target:
         return None
+
+    extra_hit: dict[str, Any] | None = None
+    if extra_cameras:
+        for cam in extra_cameras:
+            if isinstance(cam, dict) and str(cam.get("id") or "").strip() == target:
+                extra_hit = cam
+                break
+
     for cam in _CURATED_RAW:
         if cam["id"] == target:
-            return _public_record(cam)
+            return _public_record(_merge_health_overlay(cam, extra_hit))
+
     with _cache_lock:
         for _, items in _api_cache.values():
             for cam in items:
                 if cam["id"] == target:
-                    return _public_record(cam)
+                    return _public_record(_merge_health_overlay(cam, extra_hit))
+
+    if extra_hit is not None:
+        return _public_record(extra_hit)
     return None

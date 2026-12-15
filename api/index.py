@@ -16,12 +16,15 @@ available when running CamGuard locally via `./start.sh` (`server.py`).
 from __future__ import annotations
 
 import http.client
+import inspect
 import ipaddress
 import json
 import os
 import socket
 import ssl
 import sys
+import tempfile
+import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from typing import Any
@@ -33,10 +36,137 @@ if _ROOT_DIR not in sys.path:
 
 import public_cameras  # noqa: E402
 
+try:
+    import public_catalog_engine  # noqa: E402
+except ImportError:  # pragma: no cover - fallback if engine module absent
+    public_catalog_engine = None  # type: ignore[assignment]
+
 MAX_PROXY_URL_LENGTH = 2048
 MAX_PROXY_BYTES = 5 * 1024 * 1024  # 5 MiB
 MAX_PROXY_REDIRECTS = 3
 PROXY_TIMEOUT_SEC = 10.0
+MAX_CLOUD_JSON_BODY_BYTES = 64 * 1024  # 64 KiB
+
+_VALID_FEED_CATEGORIES: tuple[str, ...] = (
+    "live_on",
+    "live_intermittent",
+    "static_refresh",
+    "offline_disabled",
+)
+_CLOUD_ENGINE_LOCK = threading.Lock()
+_CLOUD_CATALOG_ENGINE: Any = None
+
+
+def _get_cloud_catalog_engine() -> Any:
+    """Return a lazily initialized PublicCatalogEngine stored in writable temp dir for serverless."""
+    global _CLOUD_CATALOG_ENGINE
+    if _CLOUD_CATALOG_ENGINE is not None:
+        return _CLOUD_CATALOG_ENGINE
+    if public_catalog_engine is None:
+        return None
+    engine_cls = getattr(public_catalog_engine, "PublicCatalogEngine", None)
+    if engine_cls is None:
+        return None
+    with _CLOUD_ENGINE_LOCK:
+        if _CLOUD_CATALOG_ENGINE is None:
+            cloud_data_dir = os.path.join(tempfile.gettempdir(), "camguard-cloud-data")
+            _CLOUD_CATALOG_ENGINE = engine_cls(data_dir=cloud_data_dir)
+    return _CLOUD_CATALOG_ENGINE
+
+
+def _empty_refresh_status() -> dict[str, Any]:
+    return {
+        "running": False,
+        "stage": "idle",
+        "started_at": None,
+        "finished_at": None,
+        "checked": 0,
+        "total_to_check": 0,
+        "added": 0,
+        "updated": 0,
+        "disabled": 0,
+        "pruned_3d": 0,
+        "catalog_total": 0,
+        "last_error": None,
+    }
+
+
+def _compute_cloud_feed_counts(cameras: list[dict[str, Any]]) -> dict[str, int]:
+    counts = {
+        "live_on": 0,
+        "live_intermittent": 0,
+        "static_refresh": 0,
+        "offline_disabled": 0,
+    }
+    classify_fn = getattr(public_catalog_engine, "classify_feed_category", None) if public_catalog_engine else None
+    for cam in cameras:
+        if not isinstance(cam, dict):
+            continue
+        cat = str(cam.get("feed_category") or "").strip().lower()
+        if cat not in counts:
+            if callable(classify_fn):
+                cat = str(classify_fn(cam))
+            elif cam.get("disabled") or cam.get("transmitting") is False:
+                cat = "offline_disabled"
+            elif str(cam.get("stream_type") or "").lower() == "snapshot":
+                cat = "static_refresh"
+            elif str(cam.get("stream_type") or "").lower() == "video":
+                cat = "live_intermittent"
+            else:
+                cat = "live_on"
+        if cat in counts:
+            counts[cat] += 1
+    return counts
+
+
+def _call_cloud_public_search(
+    query: str = "",
+    region: str = "",
+    limit: int = 60,
+    live_apis: bool = True,
+    live_only: bool = False,
+    feed_category: str = "",
+    include_disabled: bool = False,
+    extra_cameras: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Call public_cameras.search_public_cameras across both upgraded and legacy signatures."""
+    search_fn = public_cameras.search_public_cameras
+    norm_cat = str(feed_category or "").strip().lower()
+    if norm_cat not in _VALID_FEED_CATEGORIES:
+        norm_cat = ""
+    eff_include_disabled = bool(include_disabled or norm_cat == "offline_disabled")
+
+    params: set[str] = set()
+    has_var_kw = False
+    try:
+        sig = inspect.signature(search_fn)
+        params = set(sig.parameters.keys())
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    except (TypeError, ValueError):
+        pass
+
+    def _supports(name: str) -> bool:
+        return has_var_kw or name in params
+
+    kwargs: dict[str, Any] = {
+        "query": query,
+        "region": region,
+        "limit": limit,
+        "live_apis": live_apis,
+        "live_only": live_only,
+    }
+    if _supports("feed_category"):
+        kwargs["feed_category"] = norm_cat
+    if _supports("include_disabled"):
+        kwargs["include_disabled"] = eff_include_disabled
+    if _supports("extra_cameras") and extra_cameras is not None:
+        kwargs["extra_cameras"] = extra_cameras
+
+    payload = dict(search_fn(**kwargs))
+    if "feed_category_counts" not in payload:
+        cams = payload.get("cameras") if isinstance(payload.get("cameras"), list) else []
+        payload["feed_category_counts"] = _compute_cloud_feed_counts(cams)
+    return payload
 
 FEATURED_CLOUD_CAMERA_IDS: tuple[str, ...] = (
     "pub-traffic-eu-uk-london-piccadilly",
@@ -613,6 +743,10 @@ class handler(BaseHTTPRequestHandler):
             self._handle_public_cameras(query)
             return
 
+        if path == "/api/public-cameras/refresh/status":
+            self._handle_public_cameras_refresh_status()
+            return
+
         if path == "/api/proxy-image":
             self._handle_proxy_image(query)
             return
@@ -665,6 +799,10 @@ class handler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/api/public-cameras/refresh":
+            self._handle_public_cameras_refresh()
+            return
+
         if path.startswith("/api/cameras") or path.startswith("/api/public-cameras"):
             self._send_json(
                 HTTPStatus.NOT_IMPLEMENTED,
@@ -695,7 +833,42 @@ class handler(BaseHTTPRequestHandler):
             return
         self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Route not found: {path}")
 
+    def _read_optional_json_body(self) -> dict[str, Any]:
+        length_hdr = self.headers.get("Content-Length")
+        if not length_hdr:
+            return {}
+        try:
+            length = int(length_hdr)
+        except ValueError as exc:
+            raise ValueError("Invalid Content-Length header.") from exc
+        if length <= 0:
+            return {}
+        if length > MAX_CLOUD_JSON_BODY_BYTES:
+            raise ValueError("Request body too large.")
+        raw = self.rfile.read(length)
+        if not raw.strip():
+            return {}
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("Request body must be valid JSON.") from exc
+        if not isinstance(data, dict):
+            raise ValueError("JSON body must be an object.")
+        return data
+
     def _handle_public_cameras(self, query: dict[str, list[str]]) -> None:
+        engine = _get_cloud_catalog_engine()
+        extra_cameras: list[dict[str, Any]] | None = None
+        if engine is not None:
+            getter = getattr(engine, "get_merged_cameras", None) or getattr(engine, "list_catalog_cameras", None)
+            if callable(getter):
+                try:
+                    cams = getter()
+                    if isinstance(cams, list):
+                        extra_cameras = cams
+                except Exception:
+                    pass
+
         featured_raw = (query.get("featured") or [""])[0].strip().lower()
         if featured_raw in ("1", "true", "yes"):
             featured = get_featured_cloud_cameras()
@@ -706,6 +879,7 @@ class handler(BaseHTTPRequestHandler):
                     "regions": public_cameras.list_regions(),
                     "total": len(featured),
                     "live_video_count": len(featured),
+                    "feed_category_counts": _compute_cloud_feed_counts(featured),
                     "sources": ["curated_verified"],
                     "featured": True,
                 },
@@ -721,6 +895,11 @@ class handler(BaseHTTPRequestHandler):
         live_only = live_only_raw in ("1", "true", "yes", "on") or region.lower() == "live video"
         live_apis_raw = (query.get("live_apis") or ["1"])[0].strip().lower()
         live_apis = live_apis_raw not in ("0", "false", "no", "off")
+        feed_category = (query.get("feed_category") or [""])[0].strip().lower()
+        if feed_category not in _VALID_FEED_CATEGORIES:
+            feed_category = ""
+        include_disabled_raw = (query.get("include_disabled") or [""])[0].strip().lower()
+        include_disabled = include_disabled_raw in ("1", "true", "yes", "on") or feed_category == "offline_disabled"
         limit_raw = (query.get("limit") or ["60"])[0]
         try:
             limit = max(1, min(200, int(limit_raw)))
@@ -728,12 +907,15 @@ class handler(BaseHTTPRequestHandler):
             limit = 60
 
         try:
-            payload = public_cameras.search_public_cameras(
+            payload = _call_cloud_public_search(
                 query=q,
                 region=region,
                 limit=limit,
                 live_apis=live_apis,
                 live_only=live_only,
+                feed_category=feed_category,
+                include_disabled=include_disabled,
+                extra_cameras=extra_cameras,
             )
         except Exception as exc:
             self._send_error_json(
@@ -743,10 +925,98 @@ class handler(BaseHTTPRequestHandler):
             )
             return
 
+        if engine is not None and callable(getattr(engine, "get_status", None)):
+            try:
+                payload["refresh_status"] = engine.get_status()
+            except Exception:
+                pass
+
         self._send_json(
             HTTPStatus.OK,
             payload,
             cache_control="public, max-age=30, s-maxage=60, stale-while-revalidate=300",
+        )
+
+    def _handle_public_cameras_refresh(self) -> None:
+        engine = _get_cloud_catalog_engine()
+        if engine is None:
+            self._send_error_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "catalog_engine_unavailable",
+                "Public catalog discovery engine is unavailable in this deployment.",
+            )
+            return
+
+        try:
+            body = self._read_optional_json_body()
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "bad_request", str(exc))
+            return
+
+        try:
+            verify_sample = max(1, min(40, int(body.get("verify_sample", 20))))
+        except (TypeError, ValueError):
+            verify_sample = 20
+        discover_apis = bool(body.get("discover_apis", True))
+
+        try:
+            sync_fn = getattr(engine, "sync_cloud_refresh", None)
+            if callable(sync_fn):
+                sig = inspect.signature(sync_fn)
+                if "discover_apis" in sig.parameters:
+                    status = dict(sync_fn(verify_sample=verify_sample, discover_apis=discover_apis))
+                else:
+                    status = dict(sync_fn(verify_sample=verify_sample))
+            else:
+                status = dict(engine.get_status())
+        except Exception as exc:
+            self._send_error_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                "refresh_failed",
+                f"Cloud camera verification failed: {type(exc).__name__}",
+            )
+            return
+
+        try:
+            getter = getattr(engine, "get_merged_cameras", None) or getattr(engine, "list_catalog_cameras", None)
+            extra_cams = getter() if callable(getter) else None
+            counts_res = _call_cloud_public_search(
+                limit=1,
+                live_apis=False,
+                include_disabled=True,
+                extra_cameras=extra_cams if isinstance(extra_cams, list) else None,
+            )
+            feed_counts = counts_res.get("feed_category_counts") or {}
+        except Exception:
+            feed_counts = {}
+
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                **status,
+                "feed_category_counts": feed_counts,
+                "mode": "cloud",
+            },
+            cache_control="no-store",
+        )
+
+    def _handle_public_cameras_refresh_status(self) -> None:
+        engine = _get_cloud_catalog_engine()
+        if engine is None:
+            self._send_json(
+                HTTPStatus.OK,
+                {**_empty_refresh_status(), "mode": "cloud"},
+                cache_control="no-store",
+            )
+            return
+        try:
+            status = dict(engine.get_status())
+        except Exception:
+            status = _empty_refresh_status()
+        self._send_json(
+            HTTPStatus.OK,
+            {**status, "mode": "cloud"},
+            cache_control="no-store",
         )
 
     def _handle_proxy_image(self, query: dict[str, list[str]]) -> None:
