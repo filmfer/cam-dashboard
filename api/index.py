@@ -1,0 +1,714 @@
+#!/usr/bin/env python3
+"""CamGuard NVR — Vercel Python Serverless API Handler (Cloud Mode).
+
+Pure Python 3 standard library implementation exposing:
+- GET  /api/health
+- GET  /api/public-cameras
+- GET  /api/proxy-image?url=<encoded_url>   (SSRF-hardened public webcam media proxy)
+- GET  /api/cameras
+- GET  /api/mobile-devices
+- POST /api/scan                            (501 cloud_mode guidance)
+
+Local LAN discovery, per-camera credentials, and FFmpeg RTSP transcoding remain
+available when running CamGuard locally via `./start.sh` (`server.py`).
+"""
+
+from __future__ import annotations
+
+import http.client
+import ipaddress
+import json
+import os
+import socket
+import ssl
+import sys
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler
+from typing import Any
+from urllib.parse import parse_qs, urljoin, urlsplit
+
+_ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT_DIR not in sys.path:
+    sys.path.insert(0, _ROOT_DIR)
+
+import public_cameras  # noqa: E402
+
+MAX_PROXY_URL_LENGTH = 2048
+MAX_PROXY_BYTES = 5 * 1024 * 1024  # 5 MiB
+MAX_PROXY_REDIRECTS = 3
+PROXY_TIMEOUT_SEC = 10.0
+
+FEATURED_CLOUD_CAMERA_IDS: tuple[str, ...] = (
+    "pub-traffic-eu-uk-london-piccadilly",
+    "pub-live-eu-uk-london-tower-bridge",
+    "pub-live-space-nasa-tv-public",
+    "pub-traffic-am-ca-d7-101",
+)
+
+_ALLOWED_NON_IMAGE_CONTENT_TYPES: frozenset[str] = frozenset(
+    {
+        "application/vnd.apple.mpegurl",
+        "application/x-mpegurl",
+        "audio/mpegurl",
+        "audio/x-mpegurl",
+        "video/mp4",
+    }
+)
+
+_BLOCKED_EXACT_HOSTS: frozenset[str] = frozenset(
+    {
+        "localhost",
+        "ip6-localhost",
+        "ip6-loopback",
+        "metadata",
+        "metadata.google.internal",
+        "metadata.goog",
+        "instance-data",
+        "0.0.0.0",
+        "169.254.169.254",
+    }
+)
+
+_BLOCKED_HOST_SUFFIXES: tuple[str, ...] = (
+    ".localhost",
+    ".local",
+    ".internal",
+    ".localdomain",
+    ".home.arpa",
+)
+
+_BLOCKED_IPV4_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.0.0.0/24"),
+    ipaddress.ip_network("192.0.2.0/24"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("198.18.0.0/15"),
+    ipaddress.ip_network("198.51.100.0/24"),
+    ipaddress.ip_network("203.0.113.0/24"),
+    ipaddress.ip_network("224.0.0.0/4"),
+    ipaddress.ip_network("240.0.0.0/4"),
+)
+
+_BLOCKED_IPV6_NETWORKS: tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("::ffff:0:0/96"),
+    ipaddress.ip_network("64:ff9b::/96"),
+    ipaddress.ip_network("100::/64"),
+    ipaddress.ip_network("2001::/32"),
+    ipaddress.ip_network("2001:db8::/32"),
+    ipaddress.ip_network("2002::/16"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("ff00::/8"),
+)
+
+_REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
+
+
+class ProxyValidationError(Exception):
+    """Raised when a proxy target URL fails SSRF or format validation."""
+
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+def _is_public_global_ip(ip_str: str) -> bool:
+    """Return True strictly if `ip_str` is a globally routable public IP address."""
+    raw = str(ip_str or "").strip()
+    if not raw or "%" in raw:
+        return False
+
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return _is_public_global_ip(str(addr.ipv4_mapped))
+        if addr.sixtofour is not None or addr.teredo is not None:
+            return False
+        if not (
+            addr.is_global
+            and not addr.is_private
+            and not addr.is_loopback
+            and not addr.is_link_local
+            and not addr.is_multicast
+            and not addr.is_reserved
+            and not addr.is_unspecified
+        ):
+            return False
+        for net in _BLOCKED_IPV6_NETWORKS:
+            if addr in net:
+                return False
+        return True
+
+    # IPv4
+    if not (
+        addr.is_global
+        and not addr.is_private
+        and not addr.is_loopback
+        and not addr.is_link_local
+        and not addr.is_multicast
+        and not addr.is_reserved
+        and not addr.is_unspecified
+    ):
+        return False
+    for net in _BLOCKED_IPV4_NETWORKS:
+        if addr in net:
+            return False
+    return True
+
+
+def _is_allowed_content_type(raw_content_type: str) -> str | None:
+    """Validate and return normalized media content type if allowlisted, else None."""
+    ctype = str(raw_content_type or "").split(";", 1)[0].strip().lower()
+    if not ctype:
+        return None
+    if ctype.startswith("image/"):
+        # Block SVG/XML image types to prevent scriptable payloads through the proxy
+        if "svg" in ctype or "xml" in ctype:
+            return None
+        return ctype
+    if ctype in _ALLOWED_NON_IMAGE_CONTENT_TYPES:
+        return ctype
+    return None
+
+
+def _parse_literal_ip_candidate(hostname: str) -> str | None:
+    """Return normalized IP string if `hostname` is an IP literal (including shorthand/int IPv4)."""
+    clean = hostname.strip()
+    if not clean:
+        return None
+    try:
+        return str(ipaddress.ip_address(clean))
+    except ValueError:
+        pass
+    # Catch integer / octal / hex / shorthand IPv4 literals (e.g. 2130706433, 0x7f000001, 127.1)
+    if all(ch in "0123456789abcdefABCDEFxX." for ch in clean):
+        try:
+            packed = socket.inet_aton(clean)
+            return socket.inet_ntoa(packed)
+        except OSError:
+            pass
+    return None
+
+
+def validate_and_resolve_proxy_url(raw_url: str) -> tuple[str, str, int, str, str, list[str]]:
+    """Validate an HTTP/HTTPS proxy URL and resolve it strictly to public global IPs.
+
+    Returns:
+        (scheme, hostname, port, host_header, request_target, resolved_public_ips)
+
+    Raises:
+        ProxyValidationError: HTTP 400 for malformed/unsupported URLs or HTTP 403 for
+        non-public/private/loopback/metadata/internal targets.
+    """
+    url = str(raw_url or "").strip()
+    if not url:
+        raise ProxyValidationError(HTTPStatus.BAD_REQUEST, "missing_url", "Query parameter 'url' is required.")
+    if len(url) > MAX_PROXY_URL_LENGTH:
+        raise ProxyValidationError(HTTPStatus.BAD_REQUEST, "url_too_long", "URL exceeds maximum allowed length.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        raise ProxyValidationError(HTTPStatus.BAD_REQUEST, "invalid_url", "URL contains invalid control characters.")
+
+    parsed = urlsplit(url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ProxyValidationError(
+            HTTPStatus.BAD_REQUEST,
+            "invalid_scheme",
+            "Only http:// and https:// URLs are permitted.",
+        )
+
+    if parsed.username is not None or parsed.password is not None:
+        raise ProxyValidationError(
+            HTTPStatus.BAD_REQUEST,
+            "credentials_not_allowed",
+            "Embedded URL credentials are not permitted.",
+        )
+
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname or any(ch.isspace() for ch in hostname):
+        raise ProxyValidationError(HTTPStatus.BAD_REQUEST, "invalid_host", "URL must specify a valid hostname.")
+
+    normalized_host = hostname.rstrip(".")
+    if normalized_host in _BLOCKED_EXACT_HOSTS or any(
+        normalized_host.endswith(suffix) for suffix in _BLOCKED_HOST_SUFFIXES
+    ):
+        raise ProxyValidationError(
+            HTTPStatus.FORBIDDEN,
+            "blocked_host",
+            "Access to local, private, or metadata hosts is forbidden.",
+        )
+
+    try:
+        explicit_port = parsed.port
+    except ValueError as exc:
+        raise ProxyValidationError(HTTPStatus.BAD_REQUEST, "invalid_port", "URL contains an invalid port.") from exc
+
+    default_port = 443 if scheme == "https" else 80
+    port = explicit_port if explicit_port is not None else default_port
+    if port < 1 or port > 65535 or (port < 1024 and port not in (80, 443)):
+        raise ProxyValidationError(
+            HTTPStatus.FORBIDDEN,
+            "blocked_port",
+            "Target port is not allowed for webcam media proxying.",
+        )
+
+    # Check literal IPs BEFORE DNS lookup so private/loopback/metadata IPs are rejected immediately
+    literal_ip = _parse_literal_ip_candidate(hostname)
+    if literal_ip is not None:
+        if not _is_public_global_ip(literal_ip):
+            raise ProxyValidationError(
+                HTTPStatus.FORBIDDEN,
+                "blocked_ip",
+                "Target IP address is not a globally routable public address.",
+            )
+        resolved_ips = [literal_ip]
+    else:
+        try:
+            addr_infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise ProxyValidationError(
+                HTTPStatus.BAD_GATEWAY,
+                "dns_resolution_failed",
+                "Unable to resolve target hostname.",
+            ) from exc
+
+        resolved_ips = []
+        seen_ips: set[str] = set()
+        for info in addr_infos:
+            sockaddr = info[4]
+            if not sockaddr:
+                continue
+            ip_val = str(sockaddr[0])
+            if not _is_public_global_ip(ip_val):
+                raise ProxyValidationError(
+                    HTTPStatus.FORBIDDEN,
+                    "blocked_ip",
+                    "Target resolves to a private, loopback, link-local, or reserved IP address.",
+                )
+            if ip_val not in seen_ips:
+                seen_ips.add(ip_val)
+                resolved_ips.append(ip_val)
+
+        if not resolved_ips:
+            raise ProxyValidationError(
+                HTTPStatus.BAD_GATEWAY,
+                "dns_resolution_failed",
+                "Hostname did not resolve to any routable public address.",
+            )
+
+    host_header = hostname
+    if ":" in hostname and not hostname.startswith("["):
+        host_header = f"[{hostname}]"
+    if explicit_port is not None and explicit_port != default_port:
+        host_header = f"{host_header}:{explicit_port}"
+
+    req_path = parsed.path or "/"
+    if not req_path.startswith("/"):
+        req_path = "/" + req_path
+    if parsed.query:
+        req_path = f"{req_path}?{parsed.query}"
+
+    return scheme, hostname, port, host_header, req_path, resolved_ips
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection pinned to a pre-validated IP while verifying TLS against the hostname."""
+
+    def __init__(
+        self,
+        resolved_ip: str,
+        port: int,
+        sni_hostname: str,
+        timeout: float = PROXY_TIMEOUT_SEC,
+        context: ssl.SSLContext | None = None,
+    ) -> None:
+        super().__init__(
+            resolved_ip,
+            port=port,
+            timeout=timeout,
+            context=context or ssl.create_default_context(),
+        )
+        self._resolved_ip = resolved_ip
+        self._sni_hostname = sni_hostname
+
+    def connect(self) -> None:
+        raw_sock = socket.create_connection(
+            (self._resolved_ip, self.port),
+            self.timeout,
+            self.source_address,
+        )
+        if self._tunnel_host:
+            self.sock = raw_sock
+            self._tunnel()
+        self.sock = self._context.wrap_socket(raw_sock, server_hostname=self._sni_hostname)
+
+
+def fetch_proxied_media(raw_url: str) -> tuple[bytes, str]:
+    """Fetch image or HLS/MP4 media with full SSRF validation on initial URL and every redirect."""
+    current_url = str(raw_url or "").strip()
+    ssl_ctx = ssl.create_default_context()
+
+    for hop in range(MAX_PROXY_REDIRECTS + 1):
+        scheme, hostname, port, host_header, req_target, resolved_ips = validate_and_resolve_proxy_url(current_url)
+        target_ip = resolved_ips[0]
+
+        conn: http.client.HTTPConnection | None = None
+        try:
+            if scheme == "https":
+                conn = _PinnedHTTPSConnection(
+                    resolved_ip=target_ip,
+                    port=port,
+                    sni_hostname=hostname,
+                    timeout=PROXY_TIMEOUT_SEC,
+                    context=ssl_ctx,
+                )
+            else:
+                conn = http.client.HTTPConnection(
+                    target_ip,
+                    port=port,
+                    timeout=PROXY_TIMEOUT_SEC,
+                )
+
+            conn.request(
+                "GET",
+                req_target,
+                headers={
+                    "Host": host_header,
+                    "User-Agent": "CamGuard-NVR-Cloud/1.0 (+https://github.com)",
+                    "Accept": "image/*, application/vnd.apple.mpegurl, application/x-mpegurl, video/mp4;q=0.8",
+                    "Accept-Encoding": "identity",
+                    "Connection": "close",
+                },
+            )
+            resp = conn.getresponse()
+
+            if resp.status in _REDIRECT_STATUSES:
+                location = resp.getheader("Location")
+                resp.read(4096)
+                if not location:
+                    raise ProxyValidationError(
+                        HTTPStatus.BAD_GATEWAY,
+                        "invalid_redirect",
+                        "Upstream returned a redirect without a Location header.",
+                    )
+                if hop >= MAX_PROXY_REDIRECTS:
+                    raise ProxyValidationError(
+                        HTTPStatus.BAD_GATEWAY,
+                        "too_many_redirects",
+                        "Upstream exceeded maximum allowed redirects.",
+                    )
+                current_url = urljoin(current_url, location.strip())
+                continue
+
+            if resp.status != HTTPStatus.OK:
+                raise ProxyValidationError(
+                    HTTPStatus.BAD_GATEWAY,
+                    "upstream_error",
+                    f"Upstream media server returned HTTP {resp.status}.",
+                )
+
+            raw_ctype = resp.getheader("Content-Type", "")
+            allowed_ctype = _is_allowed_content_type(raw_ctype)
+            if allowed_ctype is None:
+                raise ProxyValidationError(
+                    HTTPStatus.FORBIDDEN,
+                    "disallowed_content_type",
+                    "Upstream returned a content type not permitted by the media proxy.",
+                )
+
+            content_len_hdr = resp.getheader("Content-Length")
+            if content_len_hdr:
+                try:
+                    if int(content_len_hdr) > MAX_PROXY_BYTES:
+                        raise ProxyValidationError(
+                            HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                            "payload_too_large",
+                            f"Upstream media exceeds {MAX_PROXY_BYTES // (1024 * 1024)} MB limit.",
+                        )
+                except ValueError:
+                    pass
+
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_PROXY_BYTES:
+                    raise ProxyValidationError(
+                        HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                        "payload_too_large",
+                        f"Upstream media exceeds {MAX_PROXY_BYTES // (1024 * 1024)} MB limit.",
+                    )
+                chunks.append(chunk)
+
+            return b"".join(chunks), allowed_ctype
+        except ProxyValidationError:
+            raise
+        except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
+            raise ProxyValidationError(
+                HTTPStatus.BAD_GATEWAY,
+                "upstream_fetch_failed",
+                f"Failed to fetch upstream media: {type(exc).__name__}",
+            ) from exc
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    raise ProxyValidationError(
+        HTTPStatus.BAD_GATEWAY,
+        "too_many_redirects",
+        "Upstream exceeded maximum allowed redirects.",
+    )
+
+
+def get_featured_cloud_cameras() -> list[dict[str, Any]]:
+    """Return curated live video public cameras for first-visit Cloud Mode seeding."""
+    featured: list[dict[str, Any]] = []
+    for cid in FEATURED_CLOUD_CAMERA_IDS:
+        cam = public_cameras.get_public_camera(cid)
+        if isinstance(cam, dict):
+            featured.append(cam)
+    return featured
+
+
+class handler(BaseHTTPRequestHandler):
+    """Vercel Python Serverless HTTP handler for CamGuard NVR Cloud Mode."""
+
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        # Quiet serverless stdout logging (never log proxied URLs or query args)
+        return
+
+    def _send_common_headers(self, cors: bool = True) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if cors:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
+
+    def _send_json(
+        self,
+        status: int,
+        payload: dict[str, Any],
+        cache_control: str = "no-store",
+    ) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(int(status))
+        self._send_common_headers(cors=True)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", cache_control)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_error_json(self, status: int, code: str, message: str) -> None:
+        self._send_json(status, {"error": code, "message": message}, cache_control="no-store")
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self._send_common_headers(cors=True)
+        self.send_header("Allow", "GET, POST, OPTIONS")
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        parsed = urlsplit(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        query = parse_qs(parsed.query, keep_blank_values=True)
+
+        if path == "/api/health":
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "status": "ok",
+                    "mode": "cloud",
+                    "ffmpeg": False,
+                    "camera_count": 0,
+                    "mobile_device_count": 0,
+                },
+                cache_control="no-store",
+            )
+            return
+
+        if path == "/api/public-cameras":
+            self._handle_public_cameras(query)
+            return
+
+        if path == "/api/proxy-image":
+            self._handle_proxy_image(query)
+            return
+
+        if path == "/api/cameras":
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "cameras": [],
+                    "mobile_devices": [],
+                    "scanning": False,
+                    "last_scan": None,
+                    "mode": "cloud",
+                },
+                cache_control="no-store",
+            )
+            return
+
+        if path == "/api/mobile-devices":
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "cameras": [],
+                    "mobile_devices": [],
+                    "count": 0,
+                    "scanning": False,
+                    "last_scan": None,
+                    "mode": "cloud",
+                },
+                cache_control="no-store",
+            )
+            return
+
+        self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Route not found: {path}")
+
+    def do_POST(self) -> None:
+        parsed = urlsplit(self.path)
+        path = parsed.path.rstrip("/") or "/"
+
+        if path == "/api/scan":
+            self._send_json(
+                HTTPStatus.NOT_IMPLEMENTED,
+                {
+                    "error": "cloud_mode",
+                    "message": (
+                        "LAN camera & mobile scanning is only available when running CamGuard "
+                        "locally (./start.sh). Use Public Cams to watch live worldwide feeds on Vercel."
+                    ),
+                },
+                cache_control="no-store",
+            )
+            return
+
+        if path.startswith("/api/cameras") or path.startswith("/api/public-cameras"):
+            self._send_json(
+                HTTPStatus.NOT_IMPLEMENTED,
+                {
+                    "error": "cloud_mode",
+                    "message": (
+                        "In Cloud Mode, your camera wall is stored in your browser (localStorage). "
+                        "Run ./start.sh locally for server-side NVR storage, RTSP streams, and LAN scanning."
+                    ),
+                },
+                cache_control="no-store",
+            )
+            return
+
+        self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Route not found: {path}")
+
+    def do_DELETE(self) -> None:
+        parsed = urlsplit(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        if path.startswith("/api/cameras"):
+            self._send_json(
+                HTTPStatus.NOT_IMPLEMENTED,
+                {
+                    "error": "cloud_mode",
+                    "message": "Cameras are managed in browser localStorage in Cloud Mode.",
+                },
+                cache_control="no-store",
+            )
+            return
+        self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Route not found: {path}")
+
+    def _handle_public_cameras(self, query: dict[str, list[str]]) -> None:
+        featured_raw = (query.get("featured") or [""])[0].strip().lower()
+        if featured_raw in ("1", "true", "yes"):
+            featured = get_featured_cloud_cameras()
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "cameras": featured,
+                    "regions": public_cameras.list_regions(),
+                    "total": len(featured),
+                    "live_video_count": len(featured),
+                    "sources": ["curated_verified"],
+                    "featured": True,
+                },
+                cache_control="public, max-age=300, s-maxage=600",
+            )
+            return
+
+        q = (query.get("q") or [""])[0].strip()
+        region = (query.get("region") or [""])[0].strip()
+        if region.lower() == "all":
+            region = ""
+        live_only_raw = (query.get("live_only") or [""])[0].strip().lower()
+        live_only = live_only_raw in ("1", "true", "yes", "on") or region.lower() == "live video"
+        live_apis_raw = (query.get("live_apis") or ["1"])[0].strip().lower()
+        live_apis = live_apis_raw not in ("0", "false", "no", "off")
+        limit_raw = (query.get("limit") or ["60"])[0]
+        try:
+            limit = max(1, min(200, int(limit_raw)))
+        except (TypeError, ValueError):
+            limit = 60
+
+        try:
+            payload = public_cameras.search_public_cameras(
+                query=q,
+                region=region,
+                limit=limit,
+                live_apis=live_apis,
+                live_only=live_only,
+            )
+        except Exception as exc:
+            self._send_error_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                "public_search_failed",
+                f"Failed to search public cameras: {type(exc).__name__}",
+            )
+            return
+
+        self._send_json(
+            HTTPStatus.OK,
+            payload,
+            cache_control="public, max-age=30, s-maxage=60, stale-while-revalidate=300",
+        )
+
+    def _handle_proxy_image(self, query: dict[str, list[str]]) -> None:
+        raw_url = (query.get("url") or [""])[0]
+        try:
+            data, content_type = fetch_proxied_media(raw_url)
+        except ProxyValidationError as exc:
+            self._send_error_json(exc.status, exc.code, exc.message)
+            return
+
+        self.send_response(HTTPStatus.OK)
+        self._send_common_headers(cors=True)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+        self.send_header("Cache-Control", "public, max-age=5")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(data)

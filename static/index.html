@@ -1,0 +1,681 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CamGuard NVR — Local Security Camera Dashboard</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d131d'/%3E%3Ccircle cx='16' cy='16' r='9' fill='none' stroke='%2338bdf8' stroke-width='2.2'/%3E%3Ccircle cx='16' cy='16' r='3.5' fill='%2322c55e'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Control Bar -->
+    <header class="topbar">
+      <div class="topbar-brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 28 28" width="26" height="26" fill="none">
+            <rect x="1.5" y="1.5" width="25" height="25" rx="6" stroke="currentColor" stroke-width="1.6" opacity="0.35"/>
+            <path d="M7.5 11.5C7.5 9.84 8.84 8.5 10.5 8.5H17.5C19.16 8.5 20.5 9.84 20.5 11.5V16.5C20.5 18.16 19.16 19.5 17.5 19.5H10.5C8.84 19.5 7.5 18.16 7.5 16.5V11.5Z" stroke="currentColor" stroke-width="1.7"/>
+            <circle cx="14" cy="14" r="3" stroke="#38bdf8" stroke-width="1.7"/>
+            <circle cx="18.2" cy="10.8" r="1" fill="#22c55e"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1 class="brand-title">CamGuard NVR</h1>
+          <span class="brand-subtitle" id="brand-subtitle">Local Security Camera Dashboard</span>
+        </div>
+      </div>
+
+      <div class="topbar-stats" role="region" aria-label="Camera summary">
+        <button type="button" class="stat-pill" data-stat-filter="all" id="stat-total" title="Show all cameras">
+          <span class="stat-label">Total</span>
+          <span class="stat-value" id="count-total">0</span>
+        </button>
+        <button type="button" class="stat-pill stat-pill--live" data-stat-filter="live" id="stat-live" title="Filter live cameras">
+          <span class="status-dot status-dot--live"></span>
+          <span class="stat-label">Live</span>
+          <span class="stat-value" id="count-live">0</span>
+        </button>
+        <button type="button" class="stat-pill stat-pill--auth" data-stat-filter="auth_required" id="stat-auth" title="Filter cameras requiring admin password">
+          <span class="status-dot status-dot--auth"></span>
+          <span class="stat-label">Locked</span>
+          <span class="stat-value" id="count-auth">0</span>
+        </button>
+        <button type="button" class="stat-pill stat-pill--permission" data-stat-filter="permission_required" id="stat-permission" title="Filter cameras requiring connection permission">
+          <span class="status-dot status-dot--permission"></span>
+          <span class="stat-label">Permission</span>
+          <span class="stat-value" id="count-permission">0</span>
+        </button>
+        <button type="button" class="stat-pill stat-pill--off" data-stat-filter="off" id="stat-off" title="Filter offline cameras">
+          <span class="status-dot status-dot--off"></span>
+          <span class="stat-label">Off</span>
+          <span class="stat-value" id="count-off">0</span>
+        </button>
+        <button type="button" class="stat-pill stat-pill--mobile" id="stat-mobile" title="Jump to Connected Mobile Devices (LAN)" aria-controls="mobile-devices-section">
+          <svg class="stat-mobile-icon" viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="5.5" y="2.2" width="9" height="15.6" rx="1.8"/>
+            <path d="M9 14.8h2"/>
+          </svg>
+          <span class="stat-label">Mobile</span>
+          <span class="stat-value" id="count-mobile">0</span>
+        </button>
+        <div class="health-pill" id="ffmpeg-badge" title="Checking backend FFmpeg availability...">
+          <span class="health-dot"></span>
+          <span id="ffmpeg-label">FFmpeg: Checking</span>
+        </div>
+        <div class="health-pill health-pill--cloud" id="cloud-mode-badge" hidden title="Cloud Mode on Vercel — streaming worldwide public feeds directly in your browser. Run ./start.sh locally for LAN scanning &amp; local Mac webcams.">
+          <span class="health-dot"></span>
+          <span>Cloud Mode (Public Feeds)</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div class="scan-meta">
+          <span class="scan-meta-label">Last scan</span>
+          <span class="scan-meta-value mono" id="last-scan-time">Never</span>
+        </div>
+        <button type="button" class="btn btn-secondary" id="btn-scan">
+          <span class="btn-icon" id="scan-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="10" cy="10" r="7.5" opacity="0.35"/>
+              <circle cx="10" cy="10" r="4" opacity="0.7"/>
+              <path d="M10 10L15.3 4.7"/>
+              <circle cx="10" cy="10" r="1.2" fill="currentColor"/>
+            </svg>
+          </span>
+          <span id="scan-btn-text">Scan Network</span>
+        </button>
+        <button type="button" class="btn btn-secondary" id="btn-public-cams" title="Browse worldwide free &amp; officially public webcams">
+          <span class="btn-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="10" cy="10" r="7.5"/>
+              <path d="M2.5 10h15"/>
+              <path d="M10 2.5a11 11 0 0 1 0 15"/>
+              <path d="M10 2.5a11 11 0 0 0 0 15"/>
+            </svg>
+          </span>
+          <span>Public Cams</span>
+        </button>
+        <button type="button" class="btn btn-primary" id="btn-add-camera">
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M10 4.5v11M4.5 10h11"/>
+          </svg>
+          <span>Add Camera</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Secondary Filter & Grid Control Bar -->
+    <section class="control-bar" aria-label="Search, filter, and layout controls">
+      <div class="control-left">
+        <div class="search-wrap">
+          <svg class="search-icon" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <circle cx="8.8" cy="8.8" r="5.8"/>
+            <path d="M13.2 13.2L17 17"/>
+          </svg>
+          <input
+            type="search"
+            id="search-input"
+            class="search-input"
+            placeholder="Filter by name, IP, vendor, MAC, protocol..."
+            autocomplete="off"
+            aria-label="Filter cameras"
+          >
+          <button type="button" class="search-clear" id="btn-clear-search" aria-label="Clear search" hidden>&times;</button>
+        </div>
+
+        <div class="segmented" role="group" aria-label="Filter by status" id="status-filters">
+          <button type="button" class="seg-btn is-active" data-filter="all">All</button>
+          <button type="button" class="seg-btn" data-filter="live">Live</button>
+          <button type="button" class="seg-btn" data-filter="permission_required">Permission</button>
+          <button type="button" class="seg-btn" data-filter="auth_required">Auth Required</button>
+          <button type="button" class="seg-btn" data-filter="off">Off</button>
+          <button type="button" class="seg-btn" data-filter="error" id="filter-error-btn" hidden>Error</button>
+        </div>
+      </div>
+
+      <div class="control-right">
+        <div class="layout-group">
+          <span class="control-label">Grid</span>
+          <div class="segmented" role="group" aria-label="Grid layout" id="grid-switcher">
+            <button type="button" class="seg-btn mono" data-grid="1" title="1x1 single column">1&times;1</button>
+            <button type="button" class="seg-btn mono is-active" data-grid="2" title="2x2 grid">2&times;2</button>
+            <button type="button" class="seg-btn mono" data-grid="3" title="3x3 grid">3&times;3</button>
+            <button type="button" class="seg-btn mono" data-grid="4" title="4x4 dense wall">4&times;4</button>
+          </div>
+        </div>
+
+        <button type="button" class="icon-btn" id="btn-refresh" title="Refresh camera status now" aria-label="Refresh camera status">
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M16.5 10a6.5 6.5 0 1 1-1.9-4.6"/>
+            <path d="M16.5 3.8v3.7h-3.7"/>
+          </svg>
+        </button>
+
+        <div class="sync-badge" id="sync-badge" title="Polling server status every 5 seconds without interrupting live video streams">
+          <span class="sync-dot"></span>
+          <span class="mono" id="sync-clock">--:--:--</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Main Camera Wall -->
+    <main class="workspace">
+      <!-- Cloud Mode Info Banner (shown only on Vercel / Cloud Mode) -->
+      <section class="cloud-banner" id="cloud-info-banner" aria-label="Cloud Mode information" hidden>
+        <div class="cloud-banner-left">
+          <span class="cloud-banner-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M5.5 15h9.2a3.3 3.3 0 0 0 .5-6.56A4.8 4.8 0 0 0 6 7.3a3.6 3.6 0 0 0-.5 7.7z"/>
+            </svg>
+          </span>
+          <div class="cloud-banner-copy">
+            <strong>Cloud Mode (Public Feeds)</strong>
+            <span>Stream 3,300+ worldwide public webcams directly in your browser (saved locally in this browser). LAN scanning, local Mac webcams, and RTSP feeds require running <code>./start.sh</code> locally.</span>
+          </div>
+        </div>
+        <div class="cloud-banner-actions">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-cloud-browse">Browse Public Cams</button>
+          <button type="button" class="icon-btn" id="btn-cloud-banner-dismiss" aria-label="Dismiss Cloud Mode notice" title="Dismiss">&times;</button>
+        </div>
+      </section>
+
+      <div class="camera-grid" id="camera-grid" data-grid="2" aria-live="polite"></div>
+
+      <!-- Empty State (no cameras configured/discovered) -->
+      <section class="empty-state" id="empty-state" hidden>
+        <div class="empty-card">
+          <div class="empty-icon" aria-hidden="true">
+            <svg viewBox="0 0 48 48" width="44" height="44" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="6" y="12" width="26" height="20" rx="3.5"/>
+              <path d="M32 19l10-5v20l-10-5"/>
+              <circle cx="19" cy="22" r="4.5" stroke="#38bdf8"/>
+            </svg>
+          </div>
+          <h2 id="empty-title">No Cameras Discovered Yet</h2>
+          <p id="empty-desc">
+            Run a local LAN scan to detect ONVIF, RTSP, and HTTP security cameras on your network,
+            or manually add a camera stream URL with individual admin credentials.
+          </p>
+          <div class="empty-actions">
+            <button type="button" class="btn btn-primary" id="btn-empty-scan">Scan Local Network</button>
+            <button type="button" class="btn btn-secondary" id="btn-empty-public">Browse Public Cams</button>
+            <button type="button" class="btn btn-secondary" id="btn-empty-seed" hidden>Load 4 Curated Live Feeds</button>
+            <button type="button" class="btn btn-secondary" id="btn-empty-add">Add Camera Manually</button>
+            <button type="button" class="btn btn-ghost" id="btn-empty-demo">Add Demo Camera (test://demo)</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- No Matching Filters State -->
+      <section class="empty-state" id="no-results-state" hidden>
+        <div class="empty-card empty-card--compact">
+          <h2>No Cameras Match Your Filter</h2>
+          <p id="no-results-text">Try adjusting your search query or status filter.</p>
+          <div class="empty-actions">
+            <button type="button" class="btn btn-secondary" id="btn-reset-filters">Reset Filters</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Connected Mobile Devices (LAN) -->
+      <section class="mobile-devices-section" id="mobile-devices-section" aria-labelledby="mobile-section-title">
+        <button
+          type="button"
+          class="mobile-section-header"
+          id="mobile-section-toggle"
+          aria-expanded="false"
+          aria-controls="mobile-section-body"
+        >
+          <div class="mobile-header-left">
+            <span class="mobile-header-icon" aria-hidden="true">
+              <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="5.5" y="2.2" width="9" height="15.6" rx="1.8"/>
+                <path d="M9 14.8h2"/>
+              </svg>
+            </span>
+            <h2 class="mobile-section-title" id="mobile-section-title">Connected Mobile Devices (LAN)</h2>
+            <span class="mobile-count-badge mono" id="mobile-section-count">0</span>
+          </div>
+          <div class="mobile-header-right">
+            <span class="mobile-toggle-label" id="mobile-toggle-label">Expand</span>
+            <svg class="mobile-chevron" viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5.5 7.5L10 12l4.5-4.5"/>
+            </svg>
+          </div>
+        </button>
+
+        <div class="mobile-section-body" id="mobile-section-body" hidden>
+          <div class="mobile-empty-state" id="mobile-empty-state">
+            <span class="mobile-empty-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="6.5" y="2.5" width="11" height="19" rx="2.2"/>
+                <path d="M10.5 18h3"/>
+              </svg>
+            </span>
+            <p class="mobile-empty-text" id="mobile-empty-text">Run Scan Network to detect phones and tablets on your LAN</p>
+          </div>
+
+          <div class="mobile-empty-state mobile-empty-state--compact" id="mobile-no-match" hidden>
+            <p class="mobile-empty-text">No mobile devices match your active search query.</p>
+          </div>
+
+          <div class="mobile-table-wrap" id="mobile-table-wrap" hidden>
+            <table class="mobile-table" id="mobile-devices-table">
+              <thead>
+                <tr>
+                  <th scope="col">Name</th>
+                  <th scope="col">Brand</th>
+                  <th scope="col">Model</th>
+                  <th scope="col">IP Address</th>
+                  <th scope="col">MAC Address</th>
+                  <th scope="col">Discovery Source</th>
+                </tr>
+              </thead>
+              <tbody id="mobile-devices-tbody"></tbody>
+            </table>
+          </div>
+
+          <div class="mobile-info-hint" role="note">
+            <svg class="mobile-info-icon" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="10" cy="10" r="7.5"/>
+              <path d="M10 9.2v4.3"/>
+              <circle cx="10" cy="6.6" r="0.7" fill="currentColor"/>
+            </svg>
+            <p>
+              Modern phones using Private/Randomized Wi-Fi MAC addresses may hide their brand and model unless they
+              advertise via mDNS/Bonjour on your LAN. To add a phone camera feed, run an opt-in app such as
+              <strong>DroidCam</strong> or <strong>IP Webcam</strong> and click <strong>Scan Network</strong> or
+              <strong>Add Camera</strong>.
+            </p>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Modal: Per-Camera Admin Password & Stream Credentials -->
+  <div class="modal-backdrop" id="creds-modal" role="dialog" aria-modal="true" aria-labelledby="creds-modal-title" hidden>
+    <div class="modal">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <span class="modal-icon modal-icon--amber" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="4" y="9" width="12" height="8" rx="2"/>
+              <path d="M7 9V6.5a3 3 0 0 1 6 0V9"/>
+              <circle cx="10" cy="13" r="1" fill="currentColor"/>
+            </svg>
+          </span>
+          <div>
+            <h2 id="creds-modal-title">Admin Credentials &amp; Stream</h2>
+            <p class="modal-subtitle">Configure individual admin authentication for this camera</p>
+          </div>
+        </div>
+        <button type="button" class="icon-btn modal-close" data-close-modal="creds-modal" aria-label="Close modal">&times;</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="device-summary">
+          <div class="device-summary-top">
+            <div>
+              <div class="device-name" id="creds-cam-name">Camera</div>
+              <div class="device-meta mono">
+                <span id="creds-cam-ip">0.0.0.0</span>
+                <span class="meta-sep">&bull;</span>
+                <span id="creds-cam-vendor">Unknown Vendor</span>
+              </div>
+            </div>
+            <span class="badge badge--saved" id="creds-saved-badge" hidden>Credentials Saved</span>
+          </div>
+          <div class="chip-row" id="creds-cam-chips"></div>
+        </div>
+
+        <div class="form-alert form-alert--error" id="creds-error-banner" hidden></div>
+
+        <form id="creds-form" novalidate>
+          <input type="hidden" id="creds-cam-id">
+
+          <div class="form-group" id="creds-preset-group">
+            <label for="creds-url-preset">Detected Stream Endpoints</label>
+            <select id="creds-url-preset" class="form-control mono"></select>
+          </div>
+
+          <div class="form-group">
+            <label for="creds-stream-url">Stream URL (RTSP / HLS .m3u8 / HTTP MJPEG / MP4 / test://demo)</label>
+            <input
+              type="text"
+              id="creds-stream-url"
+              class="form-control mono"
+              placeholder="rtsp://192.168.1.50:554/stream1"
+              autocomplete="off"
+            >
+          </div>
+
+          <div class="form-group">
+            <label for="creds-snapshot-url">Snapshot URL <span class="label-opt">(optional JPEG fallback)</span></label>
+            <input
+              type="text"
+              id="creds-snapshot-url"
+              class="form-control mono"
+              list="creds-snapshot-list"
+              placeholder="http://192.168.1.50/snap.jpg"
+              autocomplete="off"
+            >
+            <datalist id="creds-snapshot-list"></datalist>
+          </div>
+
+          <div class="form-row">
+            <div class="form-group">
+              <label for="creds-username">Admin Username</label>
+              <input
+                type="text"
+                id="creds-username"
+                class="form-control"
+                placeholder="admin"
+                autocomplete="username"
+              >
+            </div>
+            <div class="form-group">
+              <label for="creds-password">Admin Password</label>
+              <div class="password-field">
+                <input
+                  type="password"
+                  id="creds-password"
+                  class="form-control"
+                  placeholder="Enter camera password"
+                  autocomplete="new-password"
+                >
+                <button type="button" class="pw-toggle" data-toggle-pw="creds-password" aria-label="Show password" title="Show/hide password">
+                  <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2.2 10s3-5.2 7.8-5.2S17.8 10 17.8 10s-3 5.2-7.8 5.2S2.2 10 2.2 10z"/>
+                    <circle cx="10" cy="10" r="2.3"/>
+                  </svg>
+                </button>
+              </div>
+              <span class="field-hint" id="creds-pw-hint">Never pre-filled from server. Stored locally with 0600 permissions.</span>
+            </div>
+          </div>
+
+          <div class="modal-footer">
+            <button type="button" class="btn btn-ghost" data-close-modal="creds-modal">Cancel</button>
+            <button type="submit" class="btn btn-amber" id="btn-creds-submit">Save &amp; Turn On</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Add Camera Manually -->
+  <div class="modal-backdrop" id="add-modal" role="dialog" aria-modal="true" aria-labelledby="add-modal-title" hidden>
+    <div class="modal">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <span class="modal-icon modal-icon--accent" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M10 4.5v11M4.5 10h11"/>
+            </svg>
+          </span>
+          <div>
+            <h2 id="add-modal-title">Add Security Camera</h2>
+            <p class="modal-subtitle">Connect an RTSP, HLS (.m3u8), HTTP MJPEG, MP4 live video, snapshot, or demo feed</p>
+          </div>
+        </div>
+        <button type="button" class="icon-btn modal-close" data-close-modal="add-modal" aria-label="Close modal">&times;</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="preset-bar">
+          <span class="preset-label">Quick fill:</span>
+          <button type="button" class="chip-btn" data-add-preset="demo">Demo Feed (test://demo)</button>
+          <button type="button" class="chip-btn" data-add-preset="rtsp">RTSP Template</button>
+          <button type="button" class="chip-btn" data-add-preset="hls">HLS (.m3u8) Template</button>
+          <button type="button" class="chip-btn" data-add-preset="mjpeg">HTTP MJPEG Template</button>
+        </div>
+
+        <div class="form-alert form-alert--error" id="add-error-banner" hidden></div>
+
+        <form id="add-form" novalidate>
+          <div class="form-row">
+            <div class="form-group">
+              <label for="add-name">Camera Name <span class="req">*</span></label>
+              <input type="text" id="add-name" class="form-control" placeholder="e.g. Front Porch" required autocomplete="off">
+            </div>
+            <div class="form-group">
+              <label for="add-ip">IP Address / Host <span class="label-opt">(optional)</span></label>
+              <input type="text" id="add-ip" class="form-control mono" placeholder="192.168.1.50" autocomplete="off">
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="add-stream-url">Stream URL <span class="req">*</span></label>
+            <input
+              type="text"
+              id="add-stream-url"
+              class="form-control mono"
+              placeholder="rtsp://192.168.1.50:554/stream1 or test://demo"
+              required
+              autocomplete="off"
+            >
+          </div>
+
+          <div class="form-group">
+            <label for="add-snapshot-url">Snapshot URL <span class="label-opt">(optional)</span></label>
+            <input
+              type="text"
+              id="add-snapshot-url"
+              class="form-control mono"
+              placeholder="http://192.168.1.50/ISAPI/Streaming/channels/101/picture"
+              autocomplete="off"
+            >
+          </div>
+
+          <div class="form-row">
+            <div class="form-group">
+              <label for="add-username">Admin Username <span class="label-opt">(optional)</span></label>
+              <input type="text" id="add-username" class="form-control" placeholder="admin" autocomplete="off">
+            </div>
+            <div class="form-group">
+              <label for="add-password">Admin Password <span class="label-opt">(optional)</span></label>
+              <div class="password-field">
+                <input type="password" id="add-password" class="form-control" placeholder="Optional password" autocomplete="new-password">
+                <button type="button" class="pw-toggle" data-toggle-pw="add-password" aria-label="Show password" title="Show/hide password">
+                  <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2.2 10s3-5.2 7.8-5.2S17.8 10 17.8 10s-3 5.2-7.8 5.2S2.2 10 2.2 10z"/>
+                    <circle cx="10" cy="10" r="2.3"/>
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <label class="checkbox-row">
+            <input type="checkbox" id="add-enabled" checked>
+            <span>Turn camera ON immediately after adding</span>
+          </label>
+
+          <div class="modal-footer">
+            <button type="button" class="btn btn-ghost" data-close-modal="add-modal">Cancel</button>
+            <button type="submit" class="btn btn-primary" id="btn-add-submit">Add Camera</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Fullscreen / Focus Camera View -->
+  <div class="modal-backdrop" id="focus-modal" role="dialog" aria-modal="true" aria-labelledby="focus-title" hidden>
+    <div class="modal modal--focus">
+      <div class="modal-header modal-header--compact">
+        <div class="focus-header-left">
+          <h2 id="focus-title">Camera Feed</h2>
+          <span class="mono focus-ip" id="focus-ip"></span>
+          <span class="vendor-badge" id="focus-vendor" hidden></span>
+          <span class="stream-type-pill" id="focus-stream-type" hidden></span>
+          <span class="status-pill" id="focus-status-pill">OFF</span>
+        </div>
+        <div class="focus-header-actions">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-focus-power">Turn On</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-focus-revoke" hidden>Revoke Permission</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-focus-creds">Credentials</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-focus-snapshot">Snapshot</button>
+          <button type="button" class="icon-btn" id="btn-focus-native-fs" title="Browser Fullscreen" aria-label="Toggle browser fullscreen">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3.5 7.5v-4h4M16.5 7.5v-4h-4M3.5 12.5v4h4M16.5 12.5v4h-4"/>
+            </svg>
+          </button>
+          <button type="button" class="icon-btn modal-close" data-close-modal="focus-modal" aria-label="Close focus view">&times;</button>
+        </div>
+      </div>
+
+      <div class="focus-viewport" id="focus-viewport">
+        <img class="focus-stream-img" id="focus-img" alt="Focused live camera feed" hidden>
+        <video class="focus-stream-video" id="focus-video" autoplay loop muted playsinline hidden></video>
+        <div class="focus-hud-clock mono" id="focus-clock" hidden>--:--:--</div>
+        <div class="focus-overlay" id="focus-overlay" hidden></div>
+      </div>
+
+      <div class="focus-footer">
+        <div class="chip-row" id="focus-meta-chips"></div>
+        <div class="focus-stream-url mono" id="focus-stream-url"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Camera Connection Permission -->
+  <div class="modal-backdrop" id="permission-modal" role="dialog" aria-modal="true" aria-labelledby="permission-modal-title" hidden>
+    <div class="modal">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <span class="modal-icon modal-icon--permission" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M10 2.5L4 5v4.8c0 3.8 2.6 6.6 6 7.7 3.4-1.1 6-3.9 6-7.7V5l-6-2.5z"/>
+              <circle cx="10" cy="9.8" r="2.2"/>
+            </svg>
+          </span>
+          <div>
+            <h2 id="permission-modal-title">Camera Connection Permission</h2>
+            <p class="modal-subtitle" id="perm-modal-subtitle">Explicit opt-in permission is required before connecting</p>
+          </div>
+        </div>
+        <button type="button" class="icon-btn modal-close" data-close-modal="permission-modal" aria-label="Close modal">&times;</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="device-summary">
+          <div class="device-summary-top">
+            <div>
+              <div class="device-name" id="perm-cam-name">Camera</div>
+              <div class="device-meta mono">
+                <span id="perm-cam-ip">127.0.0.1</span>
+                <span class="meta-sep">&bull;</span>
+                <span id="perm-cam-vendor">Local Device</span>
+              </div>
+            </div>
+            <span class="status-pill status-pill--permission_required">PERMISSION</span>
+          </div>
+          <div class="chip-row" id="perm-cam-chips"></div>
+        </div>
+
+        <div class="perm-notice" id="perm-explanation"></div>
+        <div class="form-alert form-alert--error" id="perm-error-banner" hidden></div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="permission-modal">Cancel</button>
+          <button type="button" class="btn btn-permission" id="btn-perm-grant">Grant Permission &amp; Turn On</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Worldwide Free & Public Cameras -->
+  <div class="modal-backdrop" id="public-cams-modal" role="dialog" aria-modal="true" aria-labelledby="public-modal-title" hidden>
+    <div class="modal modal--public">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <span class="modal-icon modal-icon--accent" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="10" cy="10" r="7.5"/>
+              <path d="M2.5 10h15"/>
+              <path d="M10 2.5a11 11 0 0 1 0 15"/>
+              <path d="M10 2.5a11 11 0 0 0 0 15"/>
+            </svg>
+          </span>
+          <div>
+            <h2 id="public-modal-title">Worldwide Free &amp; Public Cameras</h2>
+            <p class="modal-subtitle">Officially published live HLS / MJPEG / MP4 video streams &amp; open-data public webcams</p>
+          </div>
+        </div>
+        <button type="button" class="icon-btn modal-close" data-close-modal="public-cams-modal" aria-label="Close modal">&times;</button>
+      </div>
+
+      <div class="modal-body public-modal-body">
+        <div class="public-toolbar">
+          <div class="search-wrap public-search-wrap">
+            <svg class="search-icon" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+              <circle cx="8.8" cy="8.8" r="5.8"/>
+              <path d="M13.2 13.2L17 17"/>
+            </svg>
+            <input
+              type="search"
+              id="public-search-input"
+              class="search-input"
+              placeholder="Search city, country, region, or provider (e.g. London, California, Las Vegas, Lisbon, Rio)..."
+              autocomplete="off"
+              aria-label="Search public cameras"
+            >
+          </div>
+          <label class="live-only-toggle" id="public-live-only-wrap" for="public-live-only" title="Show only continuous live video streams (HLS, MJPEG, MP4) and hide static photo snapshots">
+            <input type="checkbox" id="public-live-only">
+            <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
+            <span class="toggle-label">Live Video Only</span>
+          </label>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-public-search">Search</button>
+        </div>
+
+        <div class="public-region-pills" id="public-region-pills" role="group" aria-label="Filter public cameras by region"></div>
+        <div class="public-meta-bar" id="public-results-meta">Loading worldwide public cameras...</div>
+
+        <div class="form-alert form-alert--error" id="public-error" hidden></div>
+        <div class="public-status-msg" id="public-loading" hidden>Loading verified public cameras...</div>
+        <div class="public-status-msg" id="public-empty" hidden>No public cameras matched your search. Try another city or select "All".</div>
+        <div class="public-grid" id="public-cams-grid"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Confirm Remove Camera -->
+  <div class="modal-backdrop" id="delete-modal" role="dialog" aria-modal="true" aria-labelledby="delete-modal-title" hidden>
+    <div class="modal modal--sm">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <span class="modal-icon modal-icon--danger" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4.5 6h11M8 6V4.5h4V6M6.5 6l.7 9.5a1 1 0 0 0 1 .9h3.6a1 1 0 0 0 1-.9L13.5 6"/>
+            </svg>
+          </span>
+          <div>
+            <h2 id="delete-modal-title">Remove Camera</h2>
+            <p class="modal-subtitle">This stops any active stream and removes saved credentials</p>
+          </div>
+        </div>
+        <button type="button" class="icon-btn modal-close" data-close-modal="delete-modal" aria-label="Close modal">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p class="confirm-copy">
+          Remove <strong id="delete-cam-name">this camera</strong>
+          <span class="mono" id="delete-cam-ip"></span> from your dashboard?
+        </p>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="delete-modal">Cancel</button>
+          <button type="button" class="btn btn-danger" id="btn-confirm-delete">Remove Camera</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification Stack -->
+  <div class="toast-container" id="toast-container" aria-live="polite" aria-atomic="false"></div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

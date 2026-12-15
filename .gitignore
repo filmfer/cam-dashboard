@@ -1,0 +1,21 @@
+# Runtime data and per-camera credentials (NEVER commit)
+data/
+*.json.tmp
+
+# Vercel deployment & environment secrets
+.vercel/
+.env
+.env.*
+
+# Python environment & bytecode
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# OS / editor noise
+.DS_Store
+*.log

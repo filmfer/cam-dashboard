@@ -1,0 +1,5 @@
+# CamGuard NVR — Local Security Camera Dashboard
+# Zero third-party Python dependencies required: runs on Python 3.9+ standard library.
+# Optional system tool for RTSP-to-MJPEG transcoding:
+#   macOS: brew install ffmpeg
+#   Linux: sudo apt install ffmpeg

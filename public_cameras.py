@@ -1,0 +1,5877 @@
+"""Worldwide Free & Public Cameras catalog and live open-data API aggregator.
+
+Provides a broad, live-verified catalog of intentionally public webcams
+(tourism panoramas, national parks, volcano observatories, weather stations,
+polar research stations, space/Earth satellite imagery, and official municipal
+and highway traffic cameras) combined with 20+ keyless official open-data
+government camera APIs and optional Windy Webcams API v3 support (via
+`WINDY_API_KEY`).
+
+Ethics & safety guarantees:
+  - Strictly intentionally public, officially published camera feeds only.
+  - Zero private/unsecured IP camera indexing, zero credential/auth bypass,
+    zero CAPTCHA/paywall/anti-bot circumvention.
+  - Pure Python 3 standard library; short timeouts (<= 3.5s) and thread-safe
+    in-memory TTL caching so offline or slow upstreams degrade gracefully.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import gzip
+import json
+import os
+import re
+import ssl
+import threading
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from typing import Any
+
+# ---------------------------------------------------------------------------
+# Constants & Region Taxonomy
+# ---------------------------------------------------------------------------
+
+REGIONS: list[str] = [
+    "All",
+    "Live Video",
+    "Traffic",
+    "Portugal & Azores",
+    "Europe",
+    "North America",
+    "South America",
+    "Asia",
+    "Oceania",
+    "Africa & Middle East",
+    "Antarctica & Arctic",
+    "Space / Earth",
+]
+
+_GEO_REGIONS: list[str] = [r for r in REGIONS if r not in ("All", "Live Video", "Traffic")]
+_LIVE_VIDEO_TYPES: frozenset[str] = frozenset({"hls", "mjpeg", "video"})
+
+
+def _is_live_video(cam: dict[str, Any]) -> bool:
+    """Return True when a camera provides a continuous video livestream (HLS/MJPEG/MP4)."""
+    return str(cam.get("stream_type") or "").strip().lower() in _LIVE_VIDEO_TYPES
+
+_USER_AGENT = "CamGuard-NVR/1.0 (+public-open-data-viewer)"
+_SSL_CONTEXT = ssl.create_default_context()
+
+_API_TIMEOUT_SECONDS = 3.5        # Fast per-endpoint timeout to keep search snappy
+_CACHE_TTL_SECONDS = 300.0        # 5 minutes for successful live API fetches
+_ERROR_CACHE_TTL_SECONDS = 60.0   # 1 minute backoff when an upstream fails
+_CALTRANS_CACHE_TTL_SECONDS = 600.0
+
+_cache_lock = threading.Lock()
+_api_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+
+
+# ---------------------------------------------------------------------------
+# Text Normalization & Accent-Insensitive Matching
+# ---------------------------------------------------------------------------
+
+def _normalize_text(text: str) -> str:
+    """Fold accents/diacritics and case for forgiving international search."""
+    if not text:
+        return ""
+    decomposed = unicodedata.normalize("NFKD", str(text))
+    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return re.sub(r"\s+", " ", stripped).strip().lower()
+
+
+# Common bilingual / regional aliases appended to search haystack (internal only)
+_SEARCH_SYNONYMS: dict[str, str] = {
+    "lisbon": "lisboa portugal tejo tagus",
+    "porto": "oporto douro portugal",
+    "matosinhos": "porto oporto portugal beach coast",
+    "cascais": "lisbon lisboa portugal coast a5",
+    "angra do heroismo": "azores acores terceira island portugal",
+    "ponta delgada": "azores acores sao miguel island portugal",
+    "funchal": "madeira machico portugal island",
+    "porto santo": "madeira portugal island beach",
+    "nazare": "portugal giant waves praia do norte",
+    "coimbra": "portugal centro a1",
+    "braga": "portugal minho porto corridor a3",
+    "setubal": "portugal lisbon region arrabida",
+    "portimao": "algarve portugal beach",
+    "albufeira": "algarve portugal beach",
+    "faro": "algarve portugal",
+    "lagos": "algarve portugal",
+    "london": "uk united kingdom england britain",
+    "cardiff": "uk united kingdom wales britain",
+    "newport": "uk united kingdom wales severn",
+    "rome": "roma italia italy",
+    "venice": "venezia italia italy lagoon",
+    "genoa": "genova italia italy",
+    "turin": "torino italia italy",
+    "bolzano": "bozen south tyrol dolomites italy italia",
+    "verona": "italy italia veneto",
+    "trento": "italy italia dolomites",
+    "chamonix": "mont blanc france alps",
+    "lyon": "france rhone a7",
+    "bilbao": "spain espana basque country euskadi",
+    "malaga": "spain espana andalusia costa del sol",
+    "la palma": "canary islands canarias spain espana observatory",
+    "zurich": "zuerich switzerland swiss",
+    "zermatt": "matterhorn switzerland swiss alps",
+    "grindelwald": "jungfrau switzerland swiss alps",
+    "interlaken": "jungfrau switzerland swiss alps",
+    "montreux": "geneva lake geneva switzerland",
+    "lucerne": "luzern pilatus switzerland",
+    "prague": "praha czechia czech republic",
+    "rotterdam": "netherlands holland amsterdam region",
+    "munich": "munchen muenchen bavaria germany deutschland",
+    "vienna": "wien austria osterreich",
+    "innsbruck": "tyrol tirol austria osterreich alps",
+    "salzburg": "austria osterreich",
+    "dubrovnik": "croatia hrvatska adriatic",
+    "warsaw": "warszawa poland polska",
+    "oslo": "norway norge nordic fjord",
+    "tromso": "norway norge arctic aurora northern lights",
+    "nordkapp": "north cape norway arctic",
+    "longyearbyen": "svalbard spitsbergen norway arctic polar",
+    "stockholm": "sweden sverige nordic",
+    "helsinki": "suomi finland nordic",
+    "rovaniemi": "lapland arctic finland santa",
+    "reykjavik": "iceland island ring road nordic",
+    "vilnius": "lithuania lietuva baltic",
+    "luxembourg": "luxemburg benelux cita",
+    "waterloo": "brussels bruxelles belgium belgique",
+    "san francisco": "sf bay area california usa united states",
+    "los angeles": "la california hollywood usa united states",
+    "santa monica": "los angeles la california usa",
+    "north hollywood": "los angeles la california usa",
+    "san diego": "california socal usa united states",
+    "sacramento": "california tahoe usa united states",
+    "eureka": "california north coast redwood usa united states",
+    "salinas": "california monterey central coast usa united states",
+    "san luis obispo": "california central coast usa united states",
+    "montclair": "san bernardino inland empire los angeles california usa united states",
+    "lathrop": "stockton central valley california usa united states",
+    "buena park": "orange county anaheim los angeles california usa united states",
+    "orange": "orange county anaheim los angeles california usa united states",
+    "emeryville": "oakland san francisco bay area california usa united states",
+    "walnut creek": "san francisco bay area california usa united states",
+    "antioch": "san francisco bay area california usa united states",
+    "new york": "nyc manhattan brooklyn harbor ny usa united states",
+    "seattle": "washington wa puget sound usa united states",
+    "bainbridge island": "seattle puget sound ferry washington usa",
+    "austin": "texas tx usa united states",
+    "las vegas": "nevada nv strip usa united states",
+    "reno": "nevada nv tahoe usa united states",
+    "winnemucca": "nevada nv i80 usa united states",
+    "atlanta": "georgia ga usa united states",
+    "sarasota": "florida fl tampa miami usa united states",
+    "miami": "florida fl usa united states",
+    "new orleans": "louisiana la usa united states",
+    "shreveport": "louisiana la i20 usa united states",
+    "baton rouge": "louisiana la usa united states",
+    "des moines": "iowa ia midwest usa united states",
+    "council bluffs": "omaha iowa ia midwest usa united states",
+    "dover": "delaware de usa united states",
+    "bethany beach": "delaware de beach coast sussex usa united states",
+    "fenwick island": "delaware de beach coast sussex usa united states",
+    "philadelphia": "pennsylvania pa philly usa united states",
+    "wilmington": "delaware de i95 usa united states",
+    "toronto": "ontario canada gta",
+    "vancouver": "british columbia bc canada",
+    "calgary": "alberta canada rockies",
+    "banff": "lake louise alberta canada rockies",
+    "whistler": "british columbia vancouver canada",
+    "yosemite": "california national park usa",
+    "grand canyon": "arizona national park usa",
+    "acadia": "maine national park usa",
+    "kilauea": "hawaii volcano big island usgs usa",
+    "mauna loa": "hawaii volcano big island usgs usa",
+    "mount fuji": "fuji tokyo japan yamanashi shoji",
+    "hakuba": "japan nagano tokyo region alps",
+    "furano": "japan hokkaido sapporo",
+    "maizuru": "japan kyoto osaka kansai",
+    "niigata": "japan honshu highway tokyo region",
+    "yuzawa": "japan niigata highway tokyo region",
+    "namche bazaar": "mount everest nepal himalaya",
+    "hong kong": "hk victoria harbour china asia",
+    "singapore": "sg asia expressway",
+    "dubai": "uae united arab emirates middle east",
+    "cairo": "egypt nile africa middle east",
+    "jerusalem": "israel middle east",
+    "cape town": "south africa table mountain western cape africa",
+    "johannesburg": "south africa gauteng joburg africa",
+    "pretoria": "south africa gauteng africa",
+    "durban": "south africa kwazulu natal africa",
+    "sydney": "nsw australia harbour bridge opera",
+    "brisbane": "queensland qld australia",
+    "gold coast": "queensland qld australia",
+    "hobart": "tasmania australia",
+    "auckland": "new zealand nz north island",
+    "wellington": "new zealand nz",
+    "christchurch": "new zealand nz south island",
+    "queenstown": "new zealand nz south island",
+    "mount ruapehu": "new zealand nz volcano tongariro",
+    "mount taranaki": "new zealand nz volcano",
+    "rio de janeiro": "brazil brasil sugarloaf pao de acucar copacabana",
+    "sao paulo": "brazil brasil sp dutra",
+    "atacama": "chile andes telescope observatory south america",
+    "antofagasta": "chile atacama paranal vlt observatory south america",
+    "la silla": "chile observatory eso south america",
+    "mcmurdo station": "antarctica south pole polar ice usap",
+    "south pole": "antarctica polar ice amundsen scott noaa",
+    "palmer station": "antarctica peninsula polar ice usap",
+    "atka bay": "antarctica neumayer polar ice awi",
+    "earth orbit": "space earth satellite planet nasa noaa goes iss",
+    "solar orbit": "space sun solar nasa sdo soho",
+    "mauna kea": "hawaii space astronomy observatory sky",
+}
+
+
+# ---------------------------------------------------------------------------
+# Curated Verified Catalog (every URL live-verified HTTPS 200 OK JPEG/PNG/HLS)
+# ---------------------------------------------------------------------------
+
+def _entry(
+    cam_id: str,
+    name: str,
+    city: str,
+    country: str,
+    region: str,
+    provider: str,
+    stream_url: str,
+    *,
+    snapshot_url: str | None = None,
+    stream_type: str = "snapshot",
+    category: str = "scenic",
+    attribution: str = "Official public webcam",
+    tags: str = "",
+    curated: bool = True,
+) -> dict[str, Any]:
+    return {
+        "id": cam_id,
+        "name": name,
+        "city": city,
+        "country": country,
+        "region": region,
+        "category": category,
+        "provider": provider,
+        "stream_url": stream_url,
+        "snapshot_url": snapshot_url or stream_url,
+        "stream_type": stream_type,
+        "attribution": attribution,
+        "is_public": True,
+        "_tags": tags,
+        "_curated": curated,
+    }
+
+
+_CURATED_RAW: list[dict[str, Any]] = [
+    _entry(
+        'pub-pt-lisbon-senhora-monte',
+        'Lisbon (Lisboa) — Miradouro da Senhora do Monte',
+        'Lisbon',
+        'Portugal',
+        'Portugal & Azores',
+        'Panomax Portugal',
+        'https://live-image.panomax.com/cams/4617/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° tourism panorama (Panomax)',
+        tags='lisboa miradouro castelo tejo',
+    ),
+    _entry(
+        'pub-pt-porto-douro',
+        'Porto — Paço Episcopal & Douro River',
+        'Porto',
+        'Portugal',
+        'Portugal & Azores',
+        'Panomax Portugal',
+        'https://live-image.panomax.com/cams/3300/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° tourism panorama (Panomax)',
+        tags='oporto ribeira douro ponte dom luis',
+    ),
+    _entry(
+        'pub-pt-matosinhos-coast',
+        'Matosinhos — Porto Atlantic Coastline',
+        'Matosinhos',
+        'Portugal',
+        'Portugal & Azores',
+        'Panomax Portugal',
+        'https://live-image.panomax.com/cams/5192/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° tourism panorama (Panomax)',
+        tags='porto matosinhos beach surf atlantic',
+    ),
+    _entry(
+        'pub-pt-azores-angra',
+        'Azores — Angra do Heroísmo (Terceira Island)',
+        'Angra do Heroísmo',
+        'Portugal',
+        'Portugal & Azores',
+        'Panomax Portugal',
+        'https://live-image.panomax.com/cams/6845/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° tourism panorama (Panomax)',
+        tags='azores acores terceira ilha atlantic',
+    ),
+    _entry(
+        'pub-pt-azores-pdl',
+        'Azores — Ponta Delgada / São Miguel Panorama',
+        'Ponta Delgada',
+        'Portugal',
+        'Portugal & Azores',
+        'Panomax Portugal',
+        'https://live-image.panomax.com/cams/6195/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° tourism panorama (Panomax)',
+        tags='azores acores sao miguel ponta delgada ilha atlantic',
+    ),
+    _entry(
+        'pub-pt-madeira-machico',
+        'Madeira — Funchal & Fortaleza de São João Baptista',
+        'Funchal',
+        'Portugal',
+        'Portugal & Azores',
+        'Panomax Portugal',
+        'https://live-image.panomax.com/cams/4911/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° tourism panorama (Panomax)',
+        tags='madeira funchal machico island atlantic',
+    ),
+    _entry(
+        'pub-pt-madeira-portosanto',
+        'Madeira — Porto Santo Island (Pico de Ana Ferreira)',
+        'Porto Santo',
+        'Portugal',
+        'Portugal & Azores',
+        'Panomax Portugal',
+        'https://live-image.panomax.com/cams/4920/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° tourism panorama (Panomax)',
+        tags='madeira porto santo island beach atlantic',
+    ),
+    _entry(
+        'pub-pt-nazare-suberco',
+        'Nazaré — Miradouro do Suberco Coastline',
+        'Nazaré',
+        'Portugal',
+        'Portugal & Azores',
+        'Panomax Portugal',
+        'https://live-image.panomax.com/cams/5001/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° tourism panorama (Panomax)',
+        tags='nazare surf waves atlantic silver coast',
+    ),
+    _entry(
+        'pub-pt-coimbra-city',
+        'Coimbra — Historic City & Mondego Valley',
+        'Coimbra',
+        'Portugal',
+        'Portugal & Azores',
+        'Panomax Portugal',
+        'https://live-image.panomax.com/cams/6648/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° tourism panorama (Panomax)',
+        tags='coimbra centro portugal university mondego',
+    ),
+    _entry(
+        'pub-pt-setubal-sado',
+        'Setúbal — Sado Estuary & Arrábida Coast',
+        'Setúbal',
+        'Portugal',
+        'Portugal & Azores',
+        'Panomax Portugal',
+        'https://live-image.panomax.com/cams/5267/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° tourism panorama (Panomax)',
+        tags='setubal troia arrabida lisbon region sado',
+    ),
+    _entry(
+        'pub-pt-portimao-algarve',
+        'Portimão — Miradouro dos Três Castelos (Algarve)',
+        'Portimão',
+        'Portugal',
+        'Portugal & Azores',
+        'Panomax Portugal',
+        'https://live-image.panomax.com/cams/5139/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° tourism panorama (Panomax)',
+        tags='algarve portimao praia da rocha beach coast',
+    ),
+    _entry(
+        'pub-pt-albufeira-algarve',
+        'Albufeira — Miradouro do Pau da Bandeira',
+        'Albufeira',
+        'Portugal',
+        'Portugal & Azores',
+        'Panomax Portugal',
+        'https://live-image.panomax.com/cams/5118/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° tourism panorama (Panomax)',
+        tags='algarve beach coast',
+    ),
+    _entry(
+        'pub-pt-faro-algarve',
+        'Faro — Igreja de Santa Maria & Ria Formosa',
+        'Faro',
+        'Portugal',
+        'Portugal & Azores',
+        'Panomax Portugal',
+        'https://live-image.panomax.com/cams/5115/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° tourism panorama (Panomax)',
+        tags='algarve ria formosa south portugal',
+    ),
+    _entry(
+        'pub-pt-lagos-algarve',
+        'Lagos — Cais da Solaria Harbour',
+        'Lagos',
+        'Portugal',
+        'Portugal & Azores',
+        'Panomax Portugal',
+        'https://live-image.panomax.com/cams/5133/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° tourism panorama (Panomax)',
+        tags='algarve marina coast',
+    ),
+    _entry(
+        'pub-eu-rome-repubblica',
+        'Rome — Piazza della Repubblica Skyline',
+        'Rome',
+        'Italy',
+        'Europe',
+        'Panomax Italy',
+        'https://live-image.panomax.com/cams/5984/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° tourism panorama (Panomax)',
+        tags='roma italia centro storico',
+    ),
+    _entry(
+        'pub-eu-venice-lagoon',
+        'Venice Lagoon — Cavallino Adriatic Coast',
+        'Venice',
+        'Italy',
+        'Europe',
+        'Panomax Italy',
+        'https://live-image.panomax.com/cams/2463/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° coastal panorama (Panomax)',
+        tags='venezia venice italy veneto adriatic',
+    ),
+    _entry(
+        'pub-eu-genoa-harbour',
+        'Genoa — Porto Antico Harbour',
+        'Genoa',
+        'Italy',
+        'Europe',
+        'Panomax Italy',
+        'https://live-image.panomax.com/cams/3693/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° harbour panorama (Panomax)',
+        tags='genova liguria italy port',
+    ),
+    _entry(
+        'pub-eu-turin-hills',
+        'Turin (Torino) — San Raffaele Panorama',
+        'Turin',
+        'Italy',
+        'Europe',
+        'Panomax Italy',
+        'https://live-image.panomax.com/cams/8148/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° city panorama (Panomax)',
+        tags='torino piedmont alps italy',
+    ),
+    _entry(
+        'pub-eu-trieste-adriatic',
+        'Trieste — San Giusto & Adriatic Gulf',
+        'Trieste',
+        'Italy',
+        'Europe',
+        'Panomax Italy',
+        'https://live-image.panomax.com/cams/6949/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° city panorama (Panomax)',
+        tags='italy adriatic friuli',
+    ),
+    _entry(
+        'pub-eu-cortina-dolomites',
+        "Cortina d'Ampezzo — Dolomites Panorama",
+        "Cortina d'Ampezzo",
+        'Italy',
+        'Europe',
+        'Panomax Italy',
+        'https://live-image.panomax.com/cams/857/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° alpine panorama (Panomax)',
+        tags='dolomites milano cortina italy alps',
+    ),
+    _entry(
+        'pub-eu-courmayeur-montblanc',
+        'Courmayeur — Mont Blanc South Face',
+        'Courmayeur',
+        'Italy',
+        'Europe',
+        'Panomax Italy',
+        'https://live-image.panomax.com/cams/9465/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° alpine panorama (Panomax)',
+        tags='aosta mont blanc italy alps',
+    ),
+    _entry(
+        'pub-eu-italy-garda',
+        'Bardolino — Lake Garda Panorama',
+        'Bardolino',
+        'Italy',
+        'Europe',
+        'Foto-Webcam.eu',
+        'https://www.foto-webcam.eu/webcam/bardolino/current/640.jpg',
+        category='weather',
+        attribution='Public high-res weather webcam (Foto-Webcam.eu)',
+        tags='italy italia lake garda veneto',
+    ),
+    _entry(
+        'pub-eu-italy-malcesine',
+        'Malcesine — Lake Garda North',
+        'Malcesine',
+        'Italy',
+        'Europe',
+        'Foto-Webcam.eu',
+        'https://www.foto-webcam.eu/webcam/malcesine/current/640.jpg',
+        category='weather',
+        attribution='Public high-res weather webcam (Foto-Webcam.eu)',
+        tags='italy lake garda monte baldo',
+    ),
+    _entry(
+        'pub-eu-dolomites-dreizinnen',
+        'Dolomites — Drei Zinnen (Tre Cime di Lavaredo)',
+        'Sexten',
+        'Italy',
+        'Europe',
+        'Foto-Webcam.eu',
+        'https://www.foto-webcam.eu/webcam/dreizinnenblick/current/640.jpg',
+        category='weather',
+        attribution='Public high-res alpine webcam (Foto-Webcam.eu)',
+        tags='dolomites south tyrol italy alps',
+    ),
+    _entry(
+        'pub-eu-dolomites-merano',
+        'Merano — South Tyrol Alpine Valley',
+        'Merano',
+        'Italy',
+        'Europe',
+        'Foto-Webcam.eu',
+        'https://www.foto-webcam.eu/webcam/meran/current/640.jpg',
+        category='weather',
+        attribution='Public high-res weather webcam (Foto-Webcam.eu)',
+        tags='meran dolomites south tyrol italy',
+    ),
+    _entry(
+        'pub-eu-chamonix-montblanc',
+        'Chamonix — Aiguille du Midi (Mont Blanc)',
+        'Chamonix',
+        'France',
+        'Europe',
+        'Panomax Alps',
+        'https://live-image.panomax.com/cams/126/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° alpine panorama (Panomax)',
+        tags='france alps mont blanc glacier',
+    ),
+    _entry(
+        'pub-eu-courchevel-alps',
+        'Courchevel — French Alps 360° Panorama',
+        'Courchevel',
+        'France',
+        'Europe',
+        'Roundshot Livecam',
+        'https://courchevel.roundshot.com/cams/197',
+        category='scenic',
+        attribution='Public 360° alpine webcam (Roundshot)',
+        tags='france alps savoie ski',
+    ),
+    _entry(
+        'pub-eu-tignes-alps',
+        'Tignes — Le Lac French Alps',
+        'Tignes',
+        'France',
+        'Europe',
+        'Roundshot Livecam',
+        'https://tignes.roundshot.com/cams/220',
+        category='scenic',
+        attribution='Public 360° alpine webcam (Roundshot)',
+        tags='france alps savoie',
+    ),
+    _entry(
+        'pub-eu-valdisere-alps',
+        "Val d'Isère — French Alps",
+        "Val d'Isère",
+        'France',
+        'Europe',
+        'Roundshot Livecam',
+        'https://valdisere.roundshot.com/cams/226',
+        category='scenic',
+        attribution='Public 360° alpine webcam (Roundshot)',
+        tags='france alps savoie',
+    ),
+    _entry(
+        'pub-eu-zermatt-matterhorn',
+        'Zermatt — Matterhorn Peak 360°',
+        'Zermatt',
+        'Switzerland',
+        'Europe',
+        'Roundshot Livecam',
+        'https://zermatt.roundshot.com/cams/964',
+        category='scenic',
+        attribution='Public 360° alpine webcam (Roundshot)',
+        tags='switzerland swiss alps matterhorn valais',
+    ),
+    _entry(
+        'pub-eu-gornergrat-matterhorn',
+        'Gornergrat — Matterhorn Glacier Ridge (3,100m)',
+        'Zermatt',
+        'Switzerland',
+        'Europe',
+        'Roundshot Livecam',
+        'https://gornergrat.roundshot.com/cams/1586',
+        category='scenic',
+        attribution='Public 360° alpine webcam (Roundshot)',
+        tags='switzerland swiss alps matterhorn glacier',
+    ),
+    _entry(
+        'pub-eu-zurich-skyline',
+        'Zurich — City & Lake Zurich Skyline',
+        'Zurich',
+        'Switzerland',
+        'Europe',
+        'Zürich Tourismus / Roundshot',
+        'https://zuerichtourismus.roundshot.com/cams/86',
+        category='scenic',
+        attribution='Public 360° city webcam (Zürich Tourismus)',
+        tags='switzerland zurich zuerich lake',
+    ),
+    _entry(
+        'pub-eu-bern-city',
+        'Bern — Swiss Capital & Alps Horizon',
+        'Bern',
+        'Switzerland',
+        'Europe',
+        'Roundshot Livecam',
+        'https://bern.roundshot.com/cams/741',
+        category='scenic',
+        attribution='Public 360° city webcam (Roundshot)',
+        tags='switzerland berne capital',
+    ),
+    _entry(
+        'pub-eu-montreux-geneva',
+        'Montreux — Lake Geneva Riviera',
+        'Montreux',
+        'Switzerland',
+        'Europe',
+        'Roundshot Livecam',
+        'https://montreux.roundshot.com/cams/360',
+        category='scenic',
+        attribution='Public 360° tourism webcam (Roundshot)',
+        tags='switzerland lake geneva leman riviera',
+    ),
+    _entry(
+        'pub-eu-lugano-lake',
+        'Lugano — Lake Lugano & Ticino',
+        'Lugano',
+        'Switzerland',
+        'Europe',
+        'Lugano Turismo / Roundshot',
+        'https://lugano.roundshot.com/cams/335',
+        category='scenic',
+        attribution='Public 360° tourism webcam (Roundshot)',
+        tags='switzerland ticino lake',
+    ),
+    _entry(
+        'pub-eu-lucerne-pilatus',
+        'Lucerne — Mount Pilatus Summit',
+        'Lucerne',
+        'Switzerland',
+        'Europe',
+        'Pilatus / Roundshot',
+        'https://pilatus.roundshot.com/cams/155',
+        category='scenic',
+        attribution='Public 360° summit webcam (Roundshot)',
+        tags='switzerland luzern pilatus alps',
+    ),
+    _entry(
+        'pub-eu-jungfrau-interlaken',
+        'Interlaken — Harder Kulm & Jungfrau',
+        'Interlaken',
+        'Switzerland',
+        'Europe',
+        'Jungfrau / Roundshot',
+        'https://jungfrau.roundshot.com/cams/740',
+        category='scenic',
+        attribution='Public 360° alpine webcam (Jungfrau)',
+        tags='switzerland jungfrau bernese oberland',
+    ),
+    _entry(
+        'pub-eu-jungfrau-grindelwald',
+        'Grindelwald-First — Jungfrau Swiss Alps',
+        'Grindelwald',
+        'Switzerland',
+        'Europe',
+        'Panomax Alps',
+        'https://live-image.panomax.com/cams/200/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° alpine panorama (Panomax)',
+        tags='switzerland swiss alps jungfrau bernese oberland',
+    ),
+    _entry(
+        'pub-eu-titlis-glacier',
+        'Engelberg — Mount Titlis Glacier',
+        'Engelberg',
+        'Switzerland',
+        'Europe',
+        'TITLIS / Roundshot',
+        'https://titlis.roundshot.com/cams/167',
+        category='scenic',
+        attribution='Public 360° summit webcam (Roundshot)',
+        tags='switzerland alps glacier',
+    ),
+    _entry(
+        'pub-eu-davos-alps',
+        'Davos — Graubünden Swiss Alps',
+        'Davos',
+        'Switzerland',
+        'Europe',
+        'Roundshot Livecam',
+        'https://davos.roundshot.com/cams/338',
+        category='scenic',
+        attribution='Public 360° alpine webcam (Roundshot)',
+        tags='switzerland alps graubunden',
+    ),
+    _entry(
+        'pub-eu-spain-lapalma',
+        'La Palma — Gran Telescopio Canarias Observatory',
+        'La Palma',
+        'Spain',
+        'Europe',
+        'IAC / Gran Telescopio Canarias',
+        'https://www.gtc.iac.es/multimedia/netcam/camaraExt.jpg',
+        category='weather',
+        attribution='Public astronomical observatory webcam (GTC / IAC)',
+        tags='spain espana canary islands canarias roque muchachos',
+    ),
+    _entry(
+        'pub-eu-spain-malaga',
+        'Málaga — Costa del Sol Harbour & Skyline',
+        'Málaga',
+        'Spain',
+        'Europe',
+        'Panomax Spain',
+        'https://live-image.panomax.com/cams/5686/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° coastal panorama (Panomax)',
+        tags='spain espana andalusia costa del sol',
+    ),
+    _entry(
+        'pub-eu-spain-baqueira',
+        'Baqueira-Beret — Spanish Pyrenees',
+        'Baqueira',
+        'Spain',
+        'Europe',
+        'Roundshot Livecam',
+        'https://baqueira.roundshot.com/cams/567',
+        category='scenic',
+        attribution='Public 360° mountain webcam (Roundshot)',
+        tags='spain espana pyrenees catalonia',
+    ),
+    _entry(
+        'pub-eu-prague-petrin',
+        'Prague — Petřín Lookout Tower Skyline',
+        'Prague',
+        'Czechia',
+        'Europe',
+        'Panomax Czechia',
+        'https://live-image.panomax.com/cams/4341/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° city panorama (Panomax)',
+        tags='praha czech republic vltava castle',
+    ),
+    _entry(
+        'pub-eu-rotterdam-erasmus',
+        'Rotterdam — Erasmus Bridge (Erasmusbrug)',
+        'Rotterdam',
+        'Netherlands',
+        'Europe',
+        'Panomax Netherlands',
+        'https://live-image.panomax.com/cams/2038/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° city panorama (Panomax)',
+        tags='netherlands holland amsterdam region bridge',
+    ),
+    _entry(
+        'pub-eu-munich-city',
+        'Munich (München) — City & Alps Horizon',
+        'Munich',
+        'Germany',
+        'Europe',
+        'Foto-Webcam.eu',
+        'https://www.foto-webcam.eu/webcam/muenchen/current/640.jpg',
+        category='weather',
+        attribution='Public high-res weather webcam (Foto-Webcam.eu)',
+        tags='germany deutschland bavaria munchen muenchen',
+    ),
+    _entry(
+        'pub-eu-zugspitze-peak',
+        "Zugspitze — Germany's Highest Peak (2,962m)",
+        'Garmisch-Partenkirchen',
+        'Germany',
+        'Europe',
+        'Foto-Webcam.eu',
+        'https://www.foto-webcam.eu/webcam/zugspitze/current/640.jpg',
+        category='weather',
+        attribution='Public high-res alpine webcam (Foto-Webcam.eu)',
+        tags='germany bavaria alps summit',
+    ),
+    _entry(
+        'pub-eu-eibsee-bavaria',
+        'Eibsee & Zugspitze — Bavarian Alps',
+        'Grainau',
+        'Germany',
+        'Europe',
+        'Foto-Webcam.eu',
+        'https://www.foto-webcam.eu/webcam/eibsee-nord/current/640.jpg',
+        category='weather',
+        attribution='Public high-res weather webcam (Foto-Webcam.eu)',
+        tags='germany bavaria lake zugspitze',
+    ),
+    _entry(
+        'pub-eu-vienna-city',
+        'Vienna (Wien) — City Skyline',
+        'Vienna',
+        'Austria',
+        'Europe',
+        'Foto-Webcam.eu',
+        'https://www.foto-webcam.eu/webcam/wien/current/640.jpg',
+        category='weather',
+        attribution='Public high-res weather webcam (Foto-Webcam.eu)',
+        tags='austria osterreich wien danube',
+    ),
+    _entry(
+        'pub-eu-vienna-arsenal',
+        'Vienna (Wien) — Arsenal 360° Panorama',
+        'Vienna',
+        'Austria',
+        'Europe',
+        'Panomax Austria',
+        'https://live-image.panomax.com/cams/131/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° city panorama (Panomax)',
+        tags='austria osterreich wien',
+    ),
+    _entry(
+        'pub-eu-innsbruck-tyrol',
+        'Innsbruck — Tyrolean Alps Skyline',
+        'Innsbruck',
+        'Austria',
+        'Europe',
+        'Foto-Webcam.eu',
+        'https://www.foto-webcam.eu/webcam/innsbruck/current/640.jpg',
+        category='weather',
+        attribution='Public high-res weather webcam (Foto-Webcam.eu)',
+        tags='austria tyrol tirol alps',
+    ),
+    _entry(
+        'pub-eu-salzburg-city',
+        'Salzburg — Old Town & Fortress',
+        'Salzburg',
+        'Austria',
+        'Europe',
+        'Foto-Webcam.eu',
+        'https://www.foto-webcam.eu/webcam/salzburg/current/640.jpg',
+        category='weather',
+        attribution='Public high-res weather webcam (Foto-Webcam.eu)',
+        tags='austria salzburg alps',
+    ),
+    _entry(
+        'pub-eu-grossglockner-peak',
+        'Großglockner — Adlersruhe (3,454m Summit)',
+        'Heiligenblut',
+        'Austria',
+        'Europe',
+        'Foto-Webcam.eu',
+        'https://www.foto-webcam.eu/webcam/adlersruhe/current/640.jpg',
+        category='weather',
+        attribution='Public high-res alpine webcam (Foto-Webcam.eu)',
+        tags='austria grossglockner alps glacier',
+    ),
+    _entry(
+        'pub-eu-dubrovnik-adriatic',
+        'Dubrovnik — Adriatic Old City & Coast',
+        'Dubrovnik',
+        'Croatia',
+        'Europe',
+        'Panomax Croatia',
+        'https://live-image.panomax.com/cams/6189/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° coastal panorama (Panomax)',
+        tags='croatia dalmatia adriatic sea',
+    ),
+    _entry(
+        'pub-eu-rovinj-istria',
+        'Rovinj — Istrian Coast & Old Town',
+        'Rovinj',
+        'Croatia',
+        'Europe',
+        'Panomax Croatia',
+        'https://live-image.panomax.com/cams/4449/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° coastal panorama (Panomax)',
+        tags='croatia istria adriatic',
+    ),
+    _entry(
+        'pub-eu-ljubljana-skyline',
+        'Ljubljana — Nebotičnik City Panorama',
+        'Ljubljana',
+        'Slovenia',
+        'Europe',
+        'Panomax Slovenia',
+        'https://live-image.panomax.com/cams/5476/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° city panorama (Panomax)',
+        tags='slovenia castle alps',
+    ),
+    _entry(
+        'pub-eu-warsaw-skyline',
+        'Warsaw — Highline City Skyline',
+        'Warsaw',
+        'Poland',
+        'Europe',
+        'Panomax Poland',
+        'https://live-image.panomax.com/cams/12206/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° city panorama (Panomax)',
+        tags='poland warszawa skyline',
+    ),
+    _entry(
+        'pub-eu-oslo-holmenkollen',
+        'Oslo — Holmenkollen & Oslofjord',
+        'Oslo',
+        'Norway',
+        'Europe',
+        'Panomax Norway',
+        'https://live-image.panomax.com/cams/5100/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° city panorama (Panomax)',
+        tags='norway oslo fjord nordic',
+    ),
+    _entry(
+        'pub-eu-loen-fjord',
+        'Loen Skylift — Hoven & Nordfjord',
+        'Loen',
+        'Norway',
+        'Europe',
+        'Panomax Norway',
+        'https://live-image.panomax.com/cams/1941/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° fjord panorama (Panomax)',
+        tags='norway fjord mountain nordic',
+    ),
+    _entry(
+        'pub-eu-andalsnes-fjord',
+        'Åndalsnes — Romsdalsgondolen Fjord Peak',
+        'Åndalsnes',
+        'Norway',
+        'Europe',
+        'Panomax Norway',
+        'https://live-image.panomax.com/cams/9570/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° fjord panorama (Panomax)',
+        tags='norway romsdal fjord nordic',
+    ),
+    _entry(
+        'pub-eu-stockholm-skyline',
+        'Stockholm — City & Archipelago Skyline',
+        'Stockholm',
+        'Sweden',
+        'Europe',
+        'Panomax Sweden',
+        'https://live-image.panomax.com/cams/4836/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° city panorama (Panomax)',
+        tags='sweden sverige nordic',
+    ),
+    _entry(
+        'pub-eu-helsinki-shipyard',
+        'Helsinki — Harbour & Baltic Sea Panorama',
+        'Helsinki',
+        'Finland',
+        'Europe',
+        'Panomax Finland',
+        'https://live-image.panomax.com/cams/2506/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° harbour panorama (Panomax)',
+        tags='finland suomi baltic sea',
+    ),
+    _entry(
+        'pub-eu-uk-glastonbury',
+        'Glastonbury — Somerset Countryside',
+        'Glastonbury',
+        'United Kingdom',
+        'Europe',
+        'BBC / Panomax UK',
+        'https://live-image.panomax.com/cams/879/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° panorama (BBC / Panomax)',
+        tags='uk england somerset',
+    ),
+    _entry(
+        'pub-eu-turkey-antalya',
+        'Antalya — Olympos Teleferik Summit (2,365m)',
+        'Antalya',
+        'Turkey',
+        'Europe',
+        'Panomax Turkey',
+        'https://live-image.panomax.com/cams/10060/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° Mediterranean mountain panorama (Panomax)',
+        tags='turkey turkiye mediterranean tahtali',
+    ),
+    _entry(
+        'pub-na-yosemite-np',
+        'Yosemite National Park — Sierra Nevada Air Quality Cam',
+        'Yosemite',
+        'United States',
+        'North America',
+        'US National Park Service (NPS)',
+        'https://www.nps.gov/featurecontent/ard/webcams/images/yose.jpg',
+        category='scenic',
+        attribution='Public domain park webcam (US National Park Service)',
+        tags='california sierra nevada nature park',
+    ),
+    _entry(
+        'pub-na-grandcanyon-np',
+        'Grand Canyon National Park — South Rim',
+        'Grand Canyon',
+        'United States',
+        'North America',
+        'US National Park Service (NPS)',
+        'https://www.nps.gov/featurecontent/ard/webcams/images/grca.jpg',
+        category='scenic',
+        attribution='Public domain park webcam (US National Park Service)',
+        tags='arizona canyon nature park',
+    ),
+    _entry(
+        'pub-na-acadia-np',
+        'Acadia National Park — Maine Coastline',
+        'Acadia',
+        'United States',
+        'North America',
+        'US National Park Service (NPS)',
+        'https://www.nps.gov/featurecontent/ard/webcams/images/acad.jpg',
+        category='scenic',
+        attribution='Public domain park webcam (US National Park Service)',
+        tags='maine atlantic coast nature park',
+    ),
+    _entry(
+        'pub-na-smokymtns-np',
+        'Great Smoky Mountains National Park',
+        'Gatlinburg',
+        'United States',
+        'North America',
+        'US National Park Service (NPS)',
+        'https://www.nps.gov/featurecontent/ard/webcams/images/grsm.jpg',
+        category='scenic',
+        attribution='Public domain park webcam (US National Park Service)',
+        tags='tennessee north carolina appalachian park',
+    ),
+    _entry(
+        'pub-na-shenandoah-np',
+        'Shenandoah National Park — Blue Ridge Mountains',
+        'Shenandoah',
+        'United States',
+        'North America',
+        'US National Park Service (NPS)',
+        'https://www.nps.gov/featurecontent/ard/webcams/images/shen.jpg',
+        category='scenic',
+        attribution='Public domain park webcam (US National Park Service)',
+        tags='virginia blue ridge mountains park',
+    ),
+    _entry(
+        'pub-na-rainier-paradise',
+        'Mount Rainier National Park — Paradise Summit View',
+        'Mount Rainier',
+        'United States',
+        'North America',
+        'US National Park Service (NPS)',
+        'https://www.nps.gov/webcams-mora/mountain.jpg',
+        category='scenic',
+        attribution='Public domain park webcam (US National Park Service)',
+        tags='washington volcano glacier seattle park',
+    ),
+    _entry(
+        'pub-na-olympic-np',
+        'Olympic National Park — Pacific Northwest',
+        'Port Angeles',
+        'United States',
+        'North America',
+        'US National Park Service (NPS)',
+        'https://www.nps.gov/featurecontent/ard/webcams/images/olym.jpg',
+        category='scenic',
+        attribution='Public domain park webcam (US National Park Service)',
+        tags='washington olympic peninsula park',
+    ),
+    _entry(
+        'pub-na-sequoia-np',
+        'Sequoia National Park — Sierra Nevada',
+        'Sequoia',
+        'United States',
+        'North America',
+        'US National Park Service (NPS)',
+        'https://www.nps.gov/featurecontent/ard/webcams/images/seki.jpg',
+        category='scenic',
+        attribution='Public domain park webcam (US National Park Service)',
+        tags='california sierra nevada forest park',
+    ),
+    _entry(
+        'pub-na-joshuatree-np',
+        'Joshua Tree National Park — Mojave Desert',
+        'Joshua Tree',
+        'United States',
+        'North America',
+        'US National Park Service (NPS)',
+        'https://www.nps.gov/featurecontent/ard/webcams/images/jotr.jpg',
+        category='scenic',
+        attribution='Public domain park webcam (US National Park Service)',
+        tags='california desert mojave park',
+    ),
+    _entry(
+        'pub-na-brycecanyon-np',
+        'Bryce Canyon National Park — Hoodoo Amphitheater',
+        'Bryce Canyon',
+        'United States',
+        'North America',
+        'US National Park Service (NPS)',
+        'https://www.nps.gov/featurecontent/ard/webcams/images/brca.jpg',
+        category='scenic',
+        attribution='Public domain park webcam (US National Park Service)',
+        tags='utah canyon red rock park',
+    ),
+    _entry(
+        'pub-na-bigbend-np',
+        'Big Bend National Park — Chisos Mountains',
+        'Big Bend',
+        'United States',
+        'North America',
+        'US National Park Service (NPS)',
+        'https://www.nps.gov/featurecontent/ard/webcams/images/bibe.jpg',
+        category='scenic',
+        attribution='Public domain park webcam (US National Park Service)',
+        tags='texas desert rio grande park',
+    ),
+    _entry(
+        'pub-na-denali-np',
+        'Denali National Park — Alaska Range',
+        'Denali',
+        'United States',
+        'North America',
+        'US National Park Service (NPS)',
+        'https://www.nps.gov/featurecontent/ard/webcams/images/dena.jpg',
+        category='scenic',
+        attribution='Public domain park webcam (US National Park Service)',
+        tags='alaska mckinley mountain park',
+    ),
+    _entry(
+        'pub-na-kilauea-crater',
+        'Kīlauea Volcano — Halemaʻumaʻu Crater',
+        'Kīlauea',
+        'United States',
+        'North America',
+        'USGS Hawaiian Volcano Observatory',
+        'https://volcanoes.usgs.gov/observatories/hvo/cams/V1cam/images/M.jpg',
+        category='weather',
+        attribution='Public domain volcano monitoring camera (USGS)',
+        tags='hawaii volcano lava crater big island',
+    ),
+    _entry(
+        'pub-na-kilauea-caldera',
+        'Kīlauea Volcano — East Caldera Rim',
+        'Kīlauea',
+        'United States',
+        'North America',
+        'USGS Hawaiian Volcano Observatory',
+        'https://volcanoes.usgs.gov/cams/V2cam/images/M.jpg',
+        category='weather',
+        attribution='Public domain volcano monitoring camera (USGS)',
+        tags='hawaii volcano caldera big island',
+    ),
+    _entry(
+        'pub-na-maunaloa-summit',
+        'Mauna Loa Volcano — Mokuʻāweoweo Caldera',
+        'Mauna Loa',
+        'United States',
+        'North America',
+        'USGS Hawaiian Volcano Observatory',
+        'https://volcanoes.usgs.gov/cams/M1cam/images/M.jpg',
+        category='weather',
+        attribution='Public domain volcano monitoring camera (USGS)',
+        tags='hawaii volcano summit big island',
+    ),
+    _entry(
+        'pub-na-jacksonhole-tetons',
+        'Jackson Hole — Grand Teton Mountains 360°',
+        'Jackson',
+        'United States',
+        'North America',
+        'Roundshot Livecam',
+        'https://jacksonhole.roundshot.com/cams/553',
+        category='scenic',
+        attribution='Public 360° mountain webcam (Roundshot)',
+        tags='wyoming grand teton yellowstone rockies',
+    ),
+    _entry(
+        'pub-na-aspen-rockies',
+        'Aspen — Pyramid Peak & Colorado Rockies',
+        'Aspen',
+        'United States',
+        'North America',
+        'Roundshot Livecam',
+        'https://aspen.roundshot.com/cams/87',
+        category='scenic',
+        attribution='Public 360° mountain webcam (Roundshot)',
+        tags='colorado rockies mountain',
+    ),
+    _entry(
+        'pub-na-snowbird-wasatch',
+        'Snowbird — Wasatch Mountains, Utah',
+        'Salt Lake City',
+        'United States',
+        'North America',
+        'Roundshot Livecam',
+        'https://snowbird.roundshot.com/cams/1003',
+        category='scenic',
+        attribution='Public 360° mountain webcam (Roundshot)',
+        tags='utah salt lake city wasatch',
+    ),
+    _entry(
+        'pub-na-killington-vermont',
+        'Killington — Green Mountains, Vermont',
+        'Killington',
+        'United States',
+        'North America',
+        'Roundshot Livecam',
+        'https://killington.roundshot.com/cams/2017',
+        category='scenic',
+        attribution='Public 360° mountain webcam (Roundshot)',
+        tags='vermont new england mountains',
+    ),
+    _entry(
+        'pub-na-hartford-skyline',
+        'Hartford — Travelers Tower City Skyline',
+        'Hartford',
+        'United States',
+        'North America',
+        'Panomax USA',
+        'https://live-image.panomax.com/cams/11904/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° city panorama (Panomax)',
+        tags='connecticut new england city',
+    ),
+    _entry(
+        'pub-na-ny-harbor-buoy',
+        'New York Harbor Entrance — NOAA Marine Buoy 44065',
+        'New York',
+        'United States',
+        'North America',
+        'NOAA National Data Buoy Center',
+        'https://www.ndbc.noaa.gov/buoycam.php?station=44065',
+        category='weather',
+        attribution='Public US government marine weathercam (NOAA NDBC)',
+        tags='nyc new york harbor atlantic ocean weather',
+    ),
+    _entry(
+        'pub-na-sf-buoy',
+        'San Francisco Offshore — NOAA Marine Buoy 46026',
+        'San Francisco',
+        'United States',
+        'North America',
+        'NOAA National Data Buoy Center',
+        'https://www.ndbc.noaa.gov/buoycam.php?station=46026',
+        category='weather',
+        attribution='Public US government marine weathercam (NOAA NDBC)',
+        tags='california pacific ocean marine weather',
+    ),
+    _entry(
+        'pub-na-flkeys-buoy',
+        'Florida Keys / Gulf — NOAA Marine Buoy 42099',
+        'Key West',
+        'United States',
+        'North America',
+        'NOAA National Data Buoy Center',
+        'https://www.ndbc.noaa.gov/buoycam.php?station=42099',
+        category='weather',
+        attribution='Public US government marine weathercam (NOAA NDBC)',
+        tags='florida miami gulf ocean marine weather',
+    ),
+    _entry(
+        'pub-na-boston-buoy',
+        'Boston Bay — NOAA Marine Buoy 44013',
+        'Boston',
+        'United States',
+        'North America',
+        'NOAA National Data Buoy Center',
+        'https://www.ndbc.noaa.gov/buoycam.php?station=44013',
+        category='weather',
+        attribution='Public US government marine weathercam (NOAA NDBC)',
+        tags='massachusetts atlantic ocean marine weather',
+    ),
+    _entry(
+        'pub-na-hawaii-buoy',
+        'Hawaii Northwest — NOAA Marine Buoy 51001',
+        'Honolulu',
+        'United States',
+        'North America',
+        'NOAA National Data Buoy Center',
+        'https://www.ndbc.noaa.gov/buoycam.php?station=51001',
+        category='weather',
+        attribution='Public US government marine weathercam (NOAA NDBC)',
+        tags='hawaii pacific ocean marine weather',
+    ),
+    _entry(
+        'pub-na-banff-lakelouise',
+        'Banff / Lake Louise — Canadian Rockies 360°',
+        'Banff',
+        'Canada',
+        'North America',
+        'Roundshot Livecam',
+        'https://skilouise.roundshot.com/cams/585',
+        category='scenic',
+        attribution='Public 360° alpine webcam (Roundshot)',
+        tags='canada alberta lake louise banff rockies',
+    ),
+    _entry(
+        'pub-na-canmore-rockies',
+        'Canmore — Canadian Rockies Gateway',
+        'Canmore',
+        'Canada',
+        'North America',
+        'Panomax Canada',
+        'https://live-image.panomax.com/cams/4480/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° mountain panorama (Panomax)',
+        tags='canada alberta banff calgary rockies',
+    ),
+    _entry(
+        'pub-na-whistler-peak',
+        'Whistler Peak — Coast Mountains, BC',
+        'Whistler',
+        'Canada',
+        'North America',
+        'Panomax Canada',
+        'https://live-image.panomax.com/cams/5602/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° alpine panorama (Panomax)',
+        tags='canada british columbia vancouver whistler',
+    ),
+    _entry(
+        'pub-na-revelstoke-bc',
+        'Revelstoke — Selkirk Mountains, BC',
+        'Revelstoke',
+        'Canada',
+        'North America',
+        'Roundshot Livecam',
+        'https://revelstoke.roundshot.com/cams/2232',
+        category='scenic',
+        attribution='Public 360° mountain webcam (Roundshot)',
+        tags='canada british columbia mountains',
+    ),
+    _entry(
+        'pub-na-puertoplata-dr',
+        'Puerto Plata — Caribbean Coastline',
+        'Puerto Plata',
+        'Dominican Republic',
+        'North America',
+        'Panomax Caribbean',
+        'https://live-image.panomax.com/cams/3303/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° coastal panorama (Panomax)',
+        tags='caribbean dominican republic beach ocean',
+    ),
+    _entry(
+        'pub-sa-rio-sugarloaf',
+        'Rio de Janeiro — Sugarloaf Mountain (Pão de Açúcar)',
+        'Rio de Janeiro',
+        'Brazil',
+        'South America',
+        'Panomax Brazil',
+        'https://live-image.panomax.com/cams/1583/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° tourism panorama (Parque Bondinho / Panomax)',
+        tags='brazil brasil rio sugarloaf guanabara copacabana',
+    ),
+    _entry(
+        'pub-sa-gramado-serra',
+        'Canela / Gramado — Serra Gaúcha Observatory',
+        'Gramado',
+        'Brazil',
+        'South America',
+        'Panomax Brazil',
+        'https://live-image.panomax.com/cams/7311/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° panorama (Panomax)',
+        tags='brazil brasil rio grande do sul serra gaucha',
+    ),
+    _entry(
+        'pub-sa-chile-paranal',
+        'Atacama — ESO Paranal Very Large Telescope (VLT)',
+        'Antofagasta',
+        'Chile',
+        'South America',
+        'European Southern Observatory (ESO)',
+        'https://www.eso.org/public/archives/static/pano/latest/pano_PV_960x.jpg',
+        category='scenic',
+        attribution='Public astronomical observatory panorama (ESO)',
+        tags='chile atacama desert paranal vlt telescope andes',
+    ),
+    _entry(
+        'pub-sa-chile-apex',
+        'Atacama Desert — APEX Radio Telescope (5,100m Chajnantor)',
+        'Atacama',
+        'Chile',
+        'South America',
+        'ESO / APEX Observatory',
+        'https://www.apex-telescope.org/camera/images/10.0.6.84/image1.jpg',
+        category='weather',
+        attribution='Public astronomical observatory webcam (ESO / APEX)',
+        tags='chile andes chajnantor alma observatory desert',
+    ),
+    _entry(
+        'pub-sa-chile-lasilla',
+        'La Silla Observatory — All-Sky Cam',
+        'La Silla',
+        'Chile',
+        'South America',
+        'ESO / Danish 1.54m Observatory',
+        'https://allsky-dk154.asu.cas.cz/AllSkyCurrentImage.JPG',
+        category='weather',
+        attribution='Public astronomical all-sky webcam (La Silla / ESO)',
+        tags='chile observatory astronomy night sky',
+    ),
+    _entry(
+        'pub-as-japan-mtfuji',
+        'Mount Fuji — Lake Shoji Live View (Greater Tokyo Region)',
+        'Mount Fuji',
+        'Japan',
+        'Asia',
+        'Yamanashi Fujisan Watcher / LCNet',
+        'https://www.lcnet.jp/~live-cam/shoji/shoji-capt.jpg',
+        category='scenic',
+        attribution='Public regional weather & mountain camera (Yamanashi)',
+        tags='japan tokyo fuji fujisan yamanashi shoji lake',
+    ),
+    _entry(
+        'pub-as-japan-furano',
+        'Furano — Hokkaido Alpine Panorama',
+        'Furano',
+        'Japan',
+        'Asia',
+        'Panomax Japan',
+        'https://live-image.panomax.com/cams/10898/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° mountain panorama (Panomax)',
+        tags='japan hokkaido sapporo snow mountain',
+    ),
+    _entry(
+        'pub-as-japan-hakuba',
+        'Hakuba — Japanese Alps Mountain Harbor',
+        'Hakuba',
+        'Japan',
+        'Asia',
+        'Panomax Japan',
+        'https://live-image.panomax.com/cams/7033/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° mountain panorama (Panomax)',
+        tags='japan nagano alps tokyo region',
+    ),
+    _entry(
+        'pub-as-japan-maizuru',
+        'Kyoto Prefecture — Maizuru Bay Goro Sky Tower',
+        'Maizuru',
+        'Japan',
+        'Asia',
+        'Panomax Japan',
+        'https://live-image.panomax.com/cams/7092/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° bay panorama (Panomax)',
+        tags='japan kyoto osaka kansai sea of japan',
+    ),
+    _entry(
+        'pub-as-nepal-everest',
+        'Mount Everest — Hotel Everest View, Namche Bazaar (3,880m)',
+        'Namche Bazaar',
+        'Nepal',
+        'Asia',
+        'Panomax Nepal',
+        'https://live-image.panomax.com/cams/4623/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° Himalayan panorama (Panomax)',
+        tags='nepal himalaya mount everest sagarmatha kathmandu',
+    ),
+    _entry(
+        'pub-as-hk-victoriapeak',
+        'Hong Kong — Victoria Peak & Harbour',
+        'Hong Kong',
+        'China',
+        'Asia',
+        'Hong Kong Observatory (HKO)',
+        'https://www.hko.gov.hk/wxinfo/aws/hko_mica/vpb/latest_VPB.jpg',
+        category='weather',
+        attribution='Public open-data weather camera (Hong Kong Observatory)',
+        tags='hk harbour skyline weather',
+    ),
+    _entry(
+        'pub-as-hk-centralpier',
+        'Hong Kong — Central Pier Waterfront',
+        'Hong Kong',
+        'China',
+        'Asia',
+        'Hong Kong Observatory (HKO)',
+        'https://www.hko.gov.hk/wxinfo/aws/hko_mica/cp1/latest_CP1.jpg',
+        category='weather',
+        attribution='Public open-data weather camera (Hong Kong Observatory)',
+        tags='hk victoria harbour waterfront',
+    ),
+    _entry(
+        'pub-as-hk-kowloon',
+        'Hong Kong — Kowloon ICC Skyline',
+        'Hong Kong',
+        'China',
+        'Asia',
+        'Hong Kong Observatory (HKO)',
+        'https://www.hko.gov.hk/wxinfo/aws/hko_mica/ic2/latest_IC2.jpg',
+        category='weather',
+        attribution='Public open-data weather camera (Hong Kong Observatory)',
+        tags='hk kowloon skyscrapers',
+    ),
+    _entry(
+        'pub-as-hk-taimoshan',
+        'Hong Kong — Tai Mo Shan Summit',
+        'Hong Kong',
+        'China',
+        'Asia',
+        'Hong Kong Observatory (HKO)',
+        'https://www.hko.gov.hk/wxinfo/aws/hko_mica/tm2/latest_TM2.jpg',
+        category='weather',
+        attribution='Public open-data weather camera (Hong Kong Observatory)',
+        tags='hk mountain clouds weather',
+    ),
+    _entry(
+        'pub-as-hk-airport',
+        'Hong Kong — Sha Lo Wan & International Airport',
+        'Hong Kong',
+        'China',
+        'Asia',
+        'Hong Kong Observatory (HKO)',
+        'https://www.hko.gov.hk/wxinfo/aws/hko_mica/slw/latest_SLW.jpg',
+        category='weather',
+        attribution='Public open-data weather camera (Hong Kong Observatory)',
+        tags='hk lantau airport weather',
+    ),
+    _entry(
+        'pub-as-hk-saikung',
+        'Hong Kong — Sai Kung Coast & Islands',
+        'Hong Kong',
+        'China',
+        'Asia',
+        'Hong Kong Observatory (HKO)',
+        'https://www.hko.gov.hk/wxinfo/aws/hko_mica/sk2/latest_SK2.jpg',
+        category='weather',
+        attribution='Public open-data weather camera (Hong Kong Observatory)',
+        tags='hk sai kung coast nature',
+    ),
+    _entry(
+        'pub-as-azerbaijan-shahdag',
+        'Shahdag — Greater Caucasus Mountain Horizon',
+        'Qusar',
+        'Azerbaijan',
+        'Asia',
+        'Panomax Caucasus',
+        'https://live-image.panomax.com/cams/7003/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° mountain panorama (Panomax)',
+        tags='azerbaijan caucasus mountains',
+    ),
+    _entry(
+        'pub-af-capetown-tablemtn',
+        'Cape Town — Table Mountain & Atlantic Coast',
+        'Cape Town',
+        'South Africa',
+        'Africa & Middle East',
+        'Panomax South Africa',
+        'https://live-image.panomax.com/cams/5058/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° landmark panorama (Panomax)',
+        tags='south africa cape town table mountain africa',
+    ),
+    _entry(
+        'pub-af-cairo-tower',
+        'Cairo — Cairo Tower & Nile Skyline',
+        'Cairo',
+        'Egypt',
+        'Africa & Middle East',
+        'Panomax Egypt',
+        'https://live-image.panomax.com/cams/7691/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° city panorama (Panomax)',
+        tags='egypt cairo nile africa middle east',
+    ),
+    _entry(
+        'pub-as-dubai-burj',
+        'Dubai — Burj Al Arab Coastline',
+        'Dubai',
+        'United Arab Emirates',
+        'Africa & Middle East',
+        'Panomax Middle East',
+        'https://live-image.panomax.com/cams/2791/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° tourism panorama (Panomax)',
+        tags='uae dubai burj al arab jumeirah beach middle east',
+    ),
+    _entry(
+        'pub-me-jerusalem-skyline',
+        'Jerusalem — City Skyline Panorama',
+        'Jerusalem',
+        'Israel',
+        'Africa & Middle East',
+        'Panomax Middle East',
+        'https://live-image.panomax.com/cams/1097/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° city panorama (Panomax)',
+        tags='israel jerusalem middle east',
+    ),
+    _entry(
+        'pub-oc-sydney-barrenjoey',
+        'Sydney — Barrenjoey Lighthouse & Palm Beach',
+        'Sydney',
+        'Australia',
+        'Oceania',
+        'Panomax Australia',
+        'https://live-image.panomax.com/cams/1034/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° coastal panorama (Panomax)',
+        tags='australia nsw sydney coast ocean northern beaches',
+    ),
+    _entry(
+        'pub-oc-victoria-fallscreek',
+        'Falls Creek — Victorian Alps, Australia',
+        'Falls Creek',
+        'Australia',
+        'Oceania',
+        'Panomax Australia',
+        'https://live-image.panomax.com/cams/1833/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° alpine panorama (Panomax)',
+        tags='australia victoria melbourne alps',
+    ),
+    _entry(
+        'pub-oc-nz-queenstown',
+        'Queenstown — Skyline & Lake Wakatipu',
+        'Queenstown',
+        'New Zealand',
+        'Oceania',
+        'Panomax New Zealand',
+        'https://live-image.panomax.com/cams/2168/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° tourism panorama (Panomax)',
+        tags='nz south island southern alps lake',
+    ),
+    _entry(
+        'pub-oc-nz-queenstown-rs',
+        'Queenstown — Remarkables & Lake Wakatipu 360°',
+        'Queenstown',
+        'New Zealand',
+        'Oceania',
+        'Roundshot Livecam',
+        'https://queenstown.roundshot.com/cams/484',
+        category='scenic',
+        attribution='Public 360° tourism webcam (Roundshot)',
+        tags='nz south island remarkables lake',
+    ),
+    _entry(
+        'pub-oc-nz-ruapehu',
+        'Mount Ruapehu Volcano — North Crater View',
+        'Mount Ruapehu',
+        'New Zealand',
+        'Oceania',
+        'GeoNet (GNS Science NZ)',
+        'https://images.geonet.org.nz/volcano/cameras/latest/ruapehunorth.jpg',
+        category='weather',
+        attribution='Public open-science volcano camera (GeoNet CC-BY)',
+        tags='nz volcano north island tongariro',
+    ),
+    _entry(
+        'pub-oc-nz-ruapehu-south',
+        'Mount Ruapehu Volcano — South Slopes',
+        'Mount Ruapehu',
+        'New Zealand',
+        'Oceania',
+        'GeoNet (GNS Science NZ)',
+        'https://images.geonet.org.nz/volcano/cameras/latest/ruapehusouth.jpg',
+        category='weather',
+        attribution='Public open-science volcano camera (GeoNet CC-BY)',
+        tags='nz volcano north island',
+    ),
+    _entry(
+        'pub-oc-nz-taranaki',
+        'Mount Taranaki Volcano',
+        'Mount Taranaki',
+        'New Zealand',
+        'Oceania',
+        'GeoNet (GNS Science NZ)',
+        'https://images.geonet.org.nz/volcano/cameras/latest/taranaki.jpg',
+        category='weather',
+        attribution='Public open-science volcano camera (GeoNet CC-BY)',
+        tags='nz volcano north island',
+    ),
+    _entry(
+        'pub-oc-nz-tongariro',
+        'Mount Tongariro Volcano — Alpine Crossing',
+        'Mount Tongariro',
+        'New Zealand',
+        'Oceania',
+        'GeoNet (GNS Science NZ)',
+        'https://images.geonet.org.nz/volcano/cameras/latest/tongariro.jpg',
+        category='weather',
+        attribution='Public open-science volcano camera (GeoNet CC-BY)',
+        tags='nz volcano north island national park',
+    ),
+    _entry(
+        'pub-oc-nz-ngauruhoe',
+        'Mount Ngauruhoe Volcano',
+        'Mount Ngauruhoe',
+        'New Zealand',
+        'Oceania',
+        'GeoNet (GNS Science NZ)',
+        'https://images.geonet.org.nz/volcano/cameras/latest/ngauruhoe.jpg',
+        category='weather',
+        attribution='Public open-science volcano camera (GeoNet CC-BY)',
+        tags='nz volcano north island tongariro',
+    ),
+    _entry(
+        'pub-oc-nz-raoul-island',
+        'Raoul Island — Kermadec Volcanic Caldera',
+        'Raoul Island',
+        'New Zealand',
+        'Oceania',
+        'GeoNet (GNS Science NZ)',
+        'https://images.geonet.org.nz/volcano/cameras/latest/raoulisland.jpg',
+        category='weather',
+        attribution='Public open-science volcano camera (GeoNet CC-BY)',
+        tags='nz pacific island volcano kermadec',
+    ),
+    _entry(
+        'pub-polar-mcmurdo',
+        'McMurdo Station — Observation Hill, Antarctica',
+        'McMurdo Station',
+        'Antarctica',
+        'Antarctica & Arctic',
+        'US Antarctic Program (NSF / USAP)',
+        'https://www.usap.gov/videoclipsandmaps/images/mcmurdo-from-ob-hill.jpg',
+        category='weather',
+        attribution='Public domain polar research webcam (NSF USAP)',
+        tags='antarctica mcmurdo ross island ice polar',
+    ),
+    _entry(
+        'pub-polar-southpole-noaa',
+        'South Pole Station — Amundsen-Scott Observatory',
+        'South Pole',
+        'Antarctica',
+        'Antarctica & Arctic',
+        'NOAA Global Monitoring Laboratory',
+        'https://gml.noaa.gov/webdata/spo/webcam/medium.jpg',
+        category='weather',
+        attribution='Public domain polar research webcam (NOAA GML)',
+        tags='antarctica south pole 90s ice polar',
+    ),
+    _entry(
+        'pub-polar-palmer',
+        'Palmer Station — Antarctic Peninsula',
+        'Palmer Station',
+        'Antarctica',
+        'Antarctica & Arctic',
+        'US Antarctic Program (NSF / USAP)',
+        'https://www.usap.gov/videoclipsandmaps/images/palgould-pan.jpg',
+        category='weather',
+        attribution='Public domain polar research webcam (NSF USAP)',
+        tags='antarctica palmer peninsula glacier polar',
+    ),
+    _entry(
+        'pub-polar-neumayer3',
+        'Neumayer Station III — Ekström Ice Shelf, Antarctica',
+        'Atka Bay',
+        'Antarctica',
+        'Antarctica & Arctic',
+        'Alfred Wegener Institute (AWI)',
+        'https://www.awi.de/NM_WebCam/neumayer.jpg',
+        category='weather',
+        attribution='Public polar research webcam (AWI Germany)',
+        tags='antarctica neumayer ice shelf polar',
+    ),
+    _entry(
+        'pub-polar-polarstern',
+        'RV Polarstern — Polar Research Icebreaker 180°',
+        'Southern Ocean',
+        'Antarctica',
+        'Antarctica & Arctic',
+        'AWI / Panomax',
+        'https://live-image.panomax.com/cams/12129/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public research vessel webcam (AWI / Panomax)',
+        tags='antarctica polarstern ship icebreaker ocean',
+    ),
+    _entry(
+        'pub-polar-svalbard-kho',
+        'Longyearbyen, Svalbard — Kjell Henriksen Arctic Observatory',
+        'Longyearbyen',
+        'Norway',
+        'Antarctica & Arctic',
+        'UNIS Svalbard',
+        'https://kho.unis.no/Quicklooks/kho_sony.jpg',
+        category='weather',
+        attribution='Public Arctic aurora & weather skycam (UNIS)',
+        tags='arctic svalbard spitsbergen norway aurora polar',
+    ),
+    _entry(
+        'pub-polar-nordkapp',
+        'North Cape (Nordkapp) — 71°N Arctic Ocean Cliff',
+        'Nordkapp',
+        'Norway',
+        'Antarctica & Arctic',
+        'Panomax Norway',
+        'https://live-image.panomax.com/cams/5067/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° Arctic panorama (Panomax)',
+        tags='arctic north cape nordkapp norway barents sea',
+    ),
+    _entry(
+        'pub-polar-tromso-cablecar',
+        'Tromsø — Fjellheisen Arctic Fjord Panorama',
+        'Tromsø',
+        'Norway',
+        'Antarctica & Arctic',
+        'Panomax Norway',
+        'https://live-image.panomax.com/cams/10964/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° Arctic city panorama (Panomax)',
+        tags='arctic tromso norway aurora northern lights',
+    ),
+    _entry(
+        'pub-polar-tromso-aurora',
+        'Tromsø — University Arctic Aurora All-Sky Cam',
+        'Tromsø',
+        'Norway',
+        'Antarctica & Arctic',
+        'UiT Arctic University of Norway',
+        'https://fox.phys.uit.no/ASC/Latest_ASC01.png',
+        category='weather',
+        attribution='Public Arctic aurora all-sky camera (UiT)',
+        tags='arctic tromso norway aurora northern lights sky',
+    ),
+    _entry(
+        'pub-polar-sodankyla-aurora',
+        'Sodankylä — Finnish Lapland Aurora Skycam',
+        'Sodankylä',
+        'Finland',
+        'Antarctica & Arctic',
+        'Sodankylä Geophysical Observatory',
+        'https://www.sgo.fi/Data/RealTime/Kuvat/UCL.jpg',
+        category='weather',
+        attribution='Public Arctic aurora all-sky camera (SGO)',
+        tags='arctic lapland finland aurora northern lights',
+    ),
+    _entry(
+        'pub-polar-enontekio',
+        'Enontekiö — Arctic Lapland Kaamoskamera',
+        'Enontekiö',
+        'Finland',
+        'Antarctica & Arctic',
+        'Panomax Finland',
+        'https://live-image.panomax.com/cams/1995/recent_reduced.jpg',
+        category='scenic',
+        attribution='Public 360° Arctic Lapland panorama (Panomax)',
+        tags='arctic lapland finland snow polar',
+    ),
+    _entry(
+        'pub-sp-goes19-earth',
+        'Earth Full Disk — NOAA GOES-East (Americas & Atlantic)',
+        'Earth Orbit',
+        'Space',
+        'Space / Earth',
+        'NOAA NESDIS / GOES-19',
+        'https://cdn.star.nesdis.noaa.gov/GOES19/ABI/FD/GEOCOLOR/678x678.jpg',
+        category='space',
+        attribution='Public domain live geostationary Earth imagery (NOAA)',
+        tags='space earth satellite planet globe weather atlantic americas',
+    ),
+    _entry(
+        'pub-sp-goes18-earth',
+        'Earth Full Disk — NOAA GOES-West (Pacific & Americas)',
+        'Earth Orbit',
+        'Space',
+        'Space / Earth',
+        'NOAA NESDIS / GOES-18',
+        'https://cdn.star.nesdis.noaa.gov/GOES18/ABI/FD/GEOCOLOR/678x678.jpg',
+        category='space',
+        attribution='Public domain live geostationary Earth imagery (NOAA)',
+        tags='space earth satellite planet globe weather pacific',
+    ),
+    _entry(
+        'pub-sp-goes19-conus',
+        'North America Live — NOAA GOES-East GeoColor',
+        'Earth Orbit',
+        'Space',
+        'Space / Earth',
+        'NOAA NESDIS / GOES-19',
+        'https://cdn.star.nesdis.noaa.gov/GOES19/ABI/CONUS/GEOCOLOR/1250x750.jpg',
+        category='space',
+        attribution='Public domain live geostationary Earth imagery (NOAA)',
+        tags='space earth satellite usa north america weather',
+    ),
+    _entry(
+        'pub-sp-goes19-sa',
+        'South America Live — NOAA GOES-East GeoColor',
+        'Earth Orbit',
+        'Space',
+        'Space / Earth',
+        'NOAA NESDIS / GOES-19',
+        'https://cdn.star.nesdis.noaa.gov/GOES19/ABI/SECTOR/ssa/GEOCOLOR/900x540.jpg',
+        category='space',
+        attribution='Public domain live geostationary Earth imagery (NOAA)',
+        tags='space earth satellite south america brazil weather',
+    ),
+    _entry(
+        'pub-sp-aurora-north',
+        'Aurora Borealis Live Oval — NOAA Space Weather',
+        'Earth Orbit',
+        'Space',
+        'Space / Earth',
+        'NOAA SWPC',
+        'https://services.swpc.noaa.gov/images/animations/ovation/north/latest.jpg',
+        category='space',
+        attribution='Public domain live aurora oval forecast (NOAA SWPC)',
+        tags='space aurora northern lights arctic geomagnetic',
+    ),
+    _entry(
+        'pub-sp-nasa-sdo-171',
+        'The Sun — NASA Solar Dynamics Observatory (171Å EUV)',
+        'Solar Orbit',
+        'Space',
+        'Space / Earth',
+        'NASA GSFC / SDO',
+        'https://sdo.gsfc.nasa.gov/assets/img/latest/latest_1024_0171.jpg',
+        category='space',
+        attribution='Public domain live solar observatory imagery (NASA SDO)',
+        tags='space sun solar corona nasa astronomy',
+    ),
+    _entry(
+        'pub-sp-nasa-sdo-304',
+        'The Sun — NASA Solar Dynamics Observatory (304Å Chromosphere)',
+        'Solar Orbit',
+        'Space',
+        'Space / Earth',
+        'NASA GSFC / SDO',
+        'https://sdo.gsfc.nasa.gov/assets/img/latest/latest_1024_0304.jpg',
+        category='space',
+        attribution='Public domain live solar observatory imagery (NASA SDO)',
+        tags='space sun solar flare chromosphere nasa',
+    ),
+    _entry(
+        'pub-sp-nasa-sdo-193',
+        'The Sun — NASA Solar Dynamics Observatory (193Å Corona)',
+        'Solar Orbit',
+        'Space',
+        'Space / Earth',
+        'NASA GSFC / SDO',
+        'https://sdo.gsfc.nasa.gov/assets/img/latest/latest_1024_0193.jpg',
+        category='space',
+        attribution='Public domain live solar observatory imagery (NASA SDO)',
+        tags='space sun solar corona nasa',
+    ),
+    _entry(
+        'pub-sp-soho-lasco-c3',
+        'Solar Coronagraph — NASA/ESA SOHO LASCO C3',
+        'Solar Orbit',
+        'Space',
+        'Space / Earth',
+        'NASA / ESA SOHO',
+        'https://soho.nascom.nasa.gov/data/realtime/c3/1024/latest.jpg',
+        category='space',
+        attribution='Public domain solar coronagraph imagery (NASA/ESA)',
+        tags='space sun cme solar wind soho nasa',
+    ),
+    _entry(
+        'pub-sp-maunakea-cfht',
+        'Mauna Kea Summit — CFHT Observatory Dome Skycam',
+        'Mauna Kea',
+        'United States',
+        'Space / Earth',
+        'Canada-France-Hawaii Telescope',
+        'https://www.cfht.hawaii.edu/images/cfhtdomecam.jpg',
+        category='space',
+        attribution='Public astronomical observatory dome camera (CFHT)',
+        tags='hawaii space astronomy telescope stars summit',
+    ),
+    _entry(
+        'pub-traffic-eu-pt-lisbon-a5-miraflores',
+        'Lisbon — A5 Miraflores Motorway Traffic',
+        'Lisbon',
+        'Portugal',
+        'Portugal & Azores',
+        'Brisa Autoestradas de Portugal',
+        'https://s3.eu-west-1.amazonaws.com/brisa-vvservices-prod-images/CAM_9.png',
+        category='traffic',
+        attribution='Official public traffic camera — Brisa Concessão Rodoviária',
+        tags='traffic highway road Lisbon Portugal',
+    ),
+    _entry(
+        'pub-traffic-eu-pt-lisbon-a5-estadio',
+        'Lisbon — A5 Estádio Nacional Traffic',
+        'Lisbon',
+        'Portugal',
+        'Portugal & Azores',
+        'Brisa Autoestradas de Portugal',
+        'https://s3.eu-west-1.amazonaws.com/brisa-vvservices-prod-images/CAM_10.png',
+        category='traffic',
+        attribution='Official public traffic camera — Brisa Concessão Rodoviária',
+        tags='traffic highway road Lisbon Portugal',
+    ),
+    _entry(
+        'pub-traffic-eu-pt-cascais-a5-carcavelos',
+        'Cascais — A5 Carcavelos Toll Plaza Traffic',
+        'Cascais',
+        'Portugal',
+        'Portugal & Azores',
+        'Brisa Autoestradas de Portugal',
+        'https://s3.eu-west-1.amazonaws.com/brisa-vvservices-prod-images/CAM_12.png',
+        category='traffic',
+        attribution='Official public traffic camera — Brisa Concessão Rodoviária',
+        tags='traffic highway road Cascais Portugal',
+    ),
+    _entry(
+        'pub-traffic-eu-pt-coimbra-a1-norte',
+        'Coimbra — A1 Coimbra Norte Motorway Traffic',
+        'Coimbra',
+        'Portugal',
+        'Portugal & Azores',
+        'Brisa Autoestradas de Portugal',
+        'https://s3.eu-west-1.amazonaws.com/brisa-vvservices-prod-images/CAM_20.png',
+        category='traffic',
+        attribution='Official public traffic camera — Brisa Concessão Rodoviária',
+        tags='traffic highway road Coimbra Portugal',
+    ),
+    _entry(
+        'pub-traffic-eu-pt-braga-a3-oeste',
+        'Braga — A3 Braga Oeste (Porto Corridor) Traffic',
+        'Braga',
+        'Portugal',
+        'Portugal & Azores',
+        'Brisa Autoestradas de Portugal',
+        'https://s3.eu-west-1.amazonaws.com/brisa-vvservices-prod-images/CAM_40.png',
+        category='traffic',
+        attribution='Official public traffic camera — Brisa Concessão Rodoviária',
+        tags='traffic highway road Braga Portugal',
+    ),
+    _entry(
+        'pub-traffic-eu-uk-london-piccadilly',
+        'London — Piccadilly Circus Live Traffic Video',
+        'London',
+        'United Kingdom',
+        'Europe',
+        'Transport for London (TfL)',
+        'https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk/00001.07450.mp4',
+        snapshot_url='https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk/00001.07450.jpg',
+        stream_type='video',
+        category='traffic',
+        attribution='Official public live traffic video — Transport for London Open Data',
+        tags='traffic highway road live video mp4 jamcam London United Kingdom',
+    ),
+    _entry(
+        'pub-traffic-eu-uk-london-oxford-st',
+        'London — Oxford Street & Orchard Street Live Video',
+        'London',
+        'United Kingdom',
+        'Europe',
+        'Transport for London (TfL)',
+        'https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk/00001.08858.mp4',
+        snapshot_url='https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk/00001.08858.jpg',
+        stream_type='video',
+        category='traffic',
+        attribution='Official public live traffic video — Transport for London Open Data',
+        tags='traffic highway road live video mp4 jamcam London United Kingdom',
+    ),
+    _entry(
+        'pub-traffic-eu-uk-london-hyde-park',
+        'London — Hyde Park Corner & Park Lane Live Video',
+        'London',
+        'United Kingdom',
+        'Europe',
+        'Transport for London (TfL)',
+        'https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk/00001.08750.mp4',
+        snapshot_url='https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk/00001.08750.jpg',
+        stream_type='video',
+        category='traffic',
+        attribution='Official public live traffic video — Transport for London Open Data',
+        tags='traffic highway road live video mp4 jamcam London United Kingdom',
+    ),
+    _entry(
+        'pub-traffic-eu-uk-london-victoria-embankment',
+        'London — Victoria Embankment Traffic',
+        'London',
+        'United Kingdom',
+        'Europe',
+        'Transport for London (TfL)',
+        'https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk/00001.02500.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Transport for London Open Data',
+        tags='traffic highway road London United Kingdom',
+    ),
+    _entry(
+        'pub-traffic-eu-uk-london-euston-rd',
+        'London — Euston Road & Conway Street Live Video',
+        'London',
+        'United Kingdom',
+        'Europe',
+        'Transport for London (TfL)',
+        'https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk/00001.07387.mp4',
+        snapshot_url='https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk/00001.07387.jpg',
+        stream_type='video',
+        category='traffic',
+        attribution='Official public live traffic video — Transport for London Open Data',
+        tags='traffic highway road live video mp4 jamcam London United Kingdom',
+    ),
+    _entry(
+        'pub-traffic-eu-uk-wales-m4-severn',
+        'Newport — M4 Prince of Wales Bridge Traffic',
+        'Newport',
+        'United Kingdom',
+        'Europe',
+        'Traffic Wales (Welsh Government)',
+        'https://members.traffic.wales/cctvimages/camera58.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Traffic Wales',
+        tags='traffic highway road Newport United Kingdom',
+    ),
+    _entry(
+        'pub-traffic-eu-uk-wales-cardiff-a470',
+        'Cardiff — A470 Coryton Interchange Traffic',
+        'Cardiff',
+        'United Kingdom',
+        'Europe',
+        'Traffic Wales (Welsh Government)',
+        'https://members.traffic.wales/cctvimages/camera8014.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Traffic Wales',
+        tags='traffic highway road Cardiff United Kingdom',
+    ),
+    _entry(
+        'pub-traffic-eu-fi-helsinki-pakila',
+        'Helsinki — Ring I (Kehä I) Pakila Traffic',
+        'Helsinki',
+        'Finland',
+        'Europe',
+        'Fintraffic Digitraffic',
+        'https://weathercam.digitraffic.fi/C0151301.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Fintraffic Digitraffic CC BY 4.0',
+        tags='traffic highway road Helsinki Finland',
+    ),
+    _entry(
+        'pub-traffic-eu-fi-espoo-keha3',
+        'Espoo — Highway 1 & Ring III Traffic',
+        'Espoo',
+        'Finland',
+        'Europe',
+        'Fintraffic Digitraffic',
+        'https://weathercam.digitraffic.fi/C0152600.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Fintraffic Digitraffic CC BY 4.0',
+        tags='traffic highway road Espoo Finland',
+    ),
+    _entry(
+        'pub-traffic-eu-fi-tampere-vt3',
+        'Tampere — Highway 3 Lakalaiva Traffic',
+        'Tampere',
+        'Finland',
+        'Europe',
+        'Fintraffic Digitraffic',
+        'https://weathercam.digitraffic.fi/C0450701.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Fintraffic Digitraffic CC BY 4.0',
+        tags='traffic highway road Tampere Finland',
+    ),
+    _entry(
+        'pub-traffic-eu-fi-turku-kt40',
+        'Turku — Ring Road 40 Kärsämäki Traffic',
+        'Turku',
+        'Finland',
+        'Europe',
+        'Fintraffic Digitraffic',
+        'https://weathercam.digitraffic.fi/C0252001.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Fintraffic Digitraffic CC BY 4.0',
+        tags='traffic highway road Turku Finland',
+    ),
+    _entry(
+        'pub-traffic-eu-is-reykjavik-kambar',
+        'Reykjavík — Ring Road 1 Kambar Approach Traffic',
+        'Reykjavík',
+        'Iceland',
+        'Europe',
+        'Vegagerðin (Icelandic Road Administration)',
+        'https://www.vegagerdin.is/vgdata/vefmyndavelar/kambar_3.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Vegagerðin',
+        tags='traffic highway road Reykjavík Iceland',
+    ),
+    _entry(
+        'pub-traffic-eu-is-keflavik-reykjanesbraut',
+        'Keflavík — Route 41 Reykjanesbraut Highway Traffic',
+        'Keflavík',
+        'Iceland',
+        'Europe',
+        'Vegagerðin (Icelandic Road Administration)',
+        'https://www.vegagerdin.is/vgdata/vefmyndavelar/strandarheidi_1.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Vegagerðin',
+        tags='traffic highway road Keflavík Iceland',
+    ),
+    _entry(
+        'pub-traffic-eu-is-hellisheidi-ring1',
+        'Hveragerði — Ring Road 1 Hellisheiði Pass Traffic',
+        'Hveragerði',
+        'Iceland',
+        'Europe',
+        'Vegagerðin (Icelandic Road Administration)',
+        'https://www.vegagerdin.is/vgdata/vefmyndavelar/hellisheidi_1.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Vegagerðin',
+        tags='traffic highway road Hveragerði Iceland',
+    ),
+    _entry(
+        'pub-traffic-eu-is-akureyri-oxnadalsheidi',
+        'Akureyri — Ring Road 1 Öxnadalsheiði Pass Traffic',
+        'Akureyri',
+        'Iceland',
+        'Europe',
+        'Vegagerðin (Icelandic Road Administration)',
+        'https://www.vegagerdin.is/vgdata/vefmyndavelar/oxnadalsheidi_1.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Vegagerðin',
+        tags='traffic highway road Akureyri Iceland',
+    ),
+    _entry(
+        'pub-traffic-eu-it-brenner-a22',
+        'Brennero — A22 Brenner Pass Border Traffic',
+        'Brennero',
+        'Italy',
+        'Europe',
+        'Autostrada del Brennero (A22) / Open Data Hub',
+        'https://www.autobrennero.it/WebCamImg/km1.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Autostrada del Brennero A22',
+        tags='traffic highway road Brennero Italy',
+    ),
+    _entry(
+        'pub-traffic-eu-it-bolzano-a22',
+        'Bolzano — A22 Bolzano Nord Motorway Traffic',
+        'Bolzano',
+        'Italy',
+        'Europe',
+        'Autostrada del Brennero (A22) / Open Data Hub',
+        'https://www.autobrennero.it/WebCamImg/km77.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Autostrada del Brennero A22',
+        tags='traffic highway road Bolzano Italy',
+    ),
+    _entry(
+        'pub-traffic-eu-it-trento-a22',
+        'Trento — A22 Piedicastello Motorway Traffic',
+        'Trento',
+        'Italy',
+        'Europe',
+        'Autostrada del Brennero (A22) / Open Data Hub',
+        'https://www.autobrennero.it/WebCamImg/km138.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Autostrada del Brennero A22',
+        tags='traffic highway road Trento Italy',
+    ),
+    _entry(
+        'pub-traffic-eu-it-verona-a22',
+        'Verona — A22 Verona Nord Motorway Traffic',
+        'Verona',
+        'Italy',
+        'Europe',
+        'Autostrada del Brennero (A22) / Open Data Hub',
+        'https://www.autobrennero.it/WebCamImg/km228.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Autostrada del Brennero A22',
+        tags='traffic highway road Verona Italy',
+    ),
+    _entry(
+        'pub-traffic-eu-es-bilbao-bi637-kukularra',
+        'Bilbao — BI-637 Kukularra Interchange Traffic',
+        'Bilbao',
+        'Spain',
+        'Europe',
+        'Open Data Euskadi / Bizkaimove',
+        'https://www.bizkaimove.com/camaras/cam1.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Open Data Euskadi / Diputación Foral de Bizkaia',
+        tags='traffic highway road Bilbao Spain',
+    ),
+    _entry(
+        'pub-traffic-eu-es-bilbao-bi637-avanzada',
+        'Bilbao — BI-637 La Avanzada Expressway Traffic',
+        'Bilbao',
+        'Spain',
+        'Europe',
+        'Open Data Euskadi / Bizkaimove',
+        'https://www.bizkaimove.com/camaras/cam3.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Open Data Euskadi / Diputación Foral de Bizkaia',
+        tags='traffic highway road Bilbao Spain',
+    ),
+    _entry(
+        'pub-traffic-eu-es-getxo-bi637-leioa',
+        'Getxo — BI-637 Leioa Tunnel Approach Traffic',
+        'Getxo',
+        'Spain',
+        'Europe',
+        'Open Data Euskadi / Bizkaimove',
+        'https://www.bizkaimove.com/camaras/cam13.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Open Data Euskadi / Diputación Foral de Bizkaia',
+        tags='traffic highway road Getxo Spain',
+    ),
+    _entry(
+        'pub-traffic-eu-be-waterloo-r0',
+        'Waterloo — Brussels Ring R0 Motorway Traffic',
+        'Waterloo',
+        'Belgium',
+        'Europe',
+        'SPW Mobilité Wallonie (Trafiroutes)',
+        'https://trafiroutes.wallonie.be/images_uploaded/cameras/560.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — SPW Wallonie Trafiroutes',
+        tags='traffic highway road Waterloo Belgium',
+    ),
+    _entry(
+        'pub-traffic-eu-be-charleroi-r9',
+        'Charleroi — R9 Urban Ring Traffic',
+        'Charleroi',
+        'Belgium',
+        'Europe',
+        'SPW Mobilité Wallonie (Trafiroutes)',
+        'https://trafiroutes.wallonie.be/images_uploaded/cameras/565.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — SPW Wallonie Trafiroutes',
+        tags='traffic highway road Charleroi Belgium',
+    ),
+    _entry(
+        'pub-traffic-eu-be-liege-a3',
+        'Liège — A3 / E40 Berloz Motorway Traffic',
+        'Liège',
+        'Belgium',
+        'Europe',
+        'SPW Mobilité Wallonie (Trafiroutes)',
+        'https://trafiroutes.wallonie.be/images_uploaded/cameras/472.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — SPW Wallonie Trafiroutes',
+        tags='traffic highway road Liège Belgium',
+    ),
+    _entry(
+        'pub-traffic-eu-be-bastogne-a26',
+        'Bastogne — A26 / E25 Ardennes Motorway Traffic',
+        'Bastogne',
+        'Belgium',
+        'Europe',
+        'SPW Mobilité Wallonie (Trafiroutes)',
+        'https://trafiroutes.wallonie.be/images_uploaded/cameras/439.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — SPW Wallonie Trafiroutes',
+        tags='traffic highway road Bastogne Belgium',
+    ),
+    _entry(
+        'pub-traffic-eu-fr-lyon-a7-ternay',
+        'Lyon — A7 Ternay South Motorway Traffic',
+        'Lyon',
+        'France',
+        'Europe',
+        'DIR Centre-Est (Ministère de la Transition écologique)',
+        'https://www.webcams-dir.centre-est.developpement-durable.gouv.fr/streams/last/nce.19.thumbnail.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — DIR Centre-Est',
+        tags='traffic highway road Lyon France',
+    ),
+    _entry(
+        'pub-traffic-eu-fr-valence-n7',
+        'Valence — N7 Rhône Valley Traffic',
+        'Valence',
+        'France',
+        'Europe',
+        'DIR Centre-Est (Ministère de la Transition écologique)',
+        'https://www.webcams-dir.centre-est.developpement-durable.gouv.fr/streams/last/nce.17.thumbnail.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — DIR Centre-Est',
+        tags='traffic highway road Valence France',
+    ),
+    _entry(
+        'pub-traffic-eu-fr-chambery-n201',
+        'Chambéry — N201 & A41/A43 Alps Corridor Traffic',
+        'Chambéry',
+        'France',
+        'Europe',
+        'DIR Centre-Est (Ministère de la Transition écologique)',
+        'https://www.webcams-dir.centre-est.developpement-durable.gouv.fr/streams/last/nce.55.thumbnail.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — DIR Centre-Est',
+        tags='traffic highway road Chambéry France',
+    ),
+    _entry(
+        'pub-traffic-eu-lt-vilnius-a1',
+        'Vilnius — A1 Motorway Approach Traffic',
+        'Vilnius',
+        'Lithuania',
+        'Europe',
+        'Via Lietuva (Eismoinfo)',
+        'https://eismoinfo.lt/eismoinfo-backend/image-provider/camera/last?id=72',
+        category='traffic',
+        attribution='Official public traffic camera — Via Lietuva Eismoinfo',
+        tags='traffic highway road Vilnius Lithuania',
+    ),
+    _entry(
+        'pub-traffic-eu-lt-kaunas-a1',
+        'Kaunas — A1 Ninth Fort Interchange Traffic',
+        'Kaunas',
+        'Lithuania',
+        'Europe',
+        'Via Lietuva (Eismoinfo)',
+        'https://eismoinfo.lt/eismoinfo-backend/image-provider/camera/last?id=154',
+        category='traffic',
+        attribution='Official public traffic camera — Via Lietuva Eismoinfo',
+        tags='traffic highway road Kaunas Lithuania',
+    ),
+    _entry(
+        'pub-traffic-eu-lt-klaipeda-a1',
+        'Klaipėda — A1 Baltic Coast Approach Traffic',
+        'Klaipėda',
+        'Lithuania',
+        'Europe',
+        'Via Lietuva (Eismoinfo)',
+        'https://eismoinfo.lt/eismoinfo-backend/image-provider/camera/last?id=17',
+        category='traffic',
+        attribution='Official public traffic camera — Via Lietuva Eismoinfo',
+        tags='traffic highway road Klaipėda Lithuania',
+    ),
+    _entry(
+        'pub-traffic-eu-lu-luxembourg-a1',
+        'Luxembourg City — A1 Motorway Traffic',
+        'Luxembourg',
+        'Luxembourg',
+        'Europe',
+        'CITA (Administration des ponts et chaussées)',
+        'https://www.cita.lu/info_trafic/cameras/images/cccam_46.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — CITA Luxembourg',
+        tags='traffic highway road Luxembourg Luxembourg',
+    ),
+    _entry(
+        'pub-traffic-eu-lu-luxembourg-a6',
+        'Luxembourg — A6 Belgium Corridor Traffic',
+        'Luxembourg',
+        'Luxembourg',
+        'Europe',
+        'CITA (Administration des ponts et chaussées)',
+        'https://www.cita.lu/info_trafic/cameras/images/cccam_3.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — CITA Luxembourg',
+        tags='traffic highway road Luxembourg Luxembourg',
+    ),
+    _entry(
+        'pub-traffic-eu-no-hammerfest-rv94',
+        'Hammerfest — Rv94 Leirvik Arctic Road Traffic',
+        'Hammerfest',
+        'Norway',
+        'Europe',
+        'Statens vegvesen',
+        'https://kamera.atlas.vegvesen.no/api/images/3001032_1',
+        category='traffic',
+        attribution='Official public traffic camera — Statens vegvesen',
+        tags='traffic highway road Hammerfest Norway',
+    ),
+    _entry(
+        'pub-traffic-am-ca-d4-13',
+        'San Francisco — TV322 -- I-280 : US-101',
+        'San Francisco',
+        'United States',
+        'North America',
+        'Caltrans District 4',
+        'https://wzmedia.dot.ca.gov/D4/N280_at_JCT_101.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d4/cctv/image/tv322i280us101/tv322i280us101.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public traffic camera (Caltrans)',
+        tags='traffic highway road San Francisco United States hls live video stream',
+    ),
+    _entry(
+        'pub-traffic-am-ca-d7-101',
+        'Santa Monica — I-10 : (101) Mcclure West',
+        'Santa Monica',
+        'United States',
+        'North America',
+        'Caltrans District 7',
+        'https://wzmedia.dot.ca.gov/D7/CCTV-101.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d7/cctv/image/i10101mcclurewest/i10101mcclurewest.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public traffic camera (Caltrans)',
+        tags='traffic highway road Santa Monica United States hls live video stream',
+    ),
+    _entry(
+        'pub-traffic-am-ca-d7-97',
+        'North Hollywood — SR-170 : (97) Oxnard St',
+        'North Hollywood',
+        'United States',
+        'North America',
+        'Caltrans District 7',
+        'https://wzmedia.dot.ca.gov/D7/CCTV-097.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d7/cctv/image/sr17097oxnardst/sr17097oxnardst.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public traffic camera (Caltrans)',
+        tags='traffic highway road North Hollywood United States hls live video stream',
+    ),
+    _entry(
+        'pub-traffic-am-ca-d11-8',
+        'San Diego — (C008) I-5 : Just South Of I-8',
+        'San Diego',
+        'United States',
+        'North America',
+        'Caltrans District 11',
+        'https://wzmedia.dot.ca.gov/D11/C008_NB_5_JSO_Rte_8.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d11/cctv/image/c008i5justsouthofi8/c008i5justsouthofi8.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public traffic camera (Caltrans)',
+        tags='traffic highway road San Diego United States hls live video stream',
+    ),
+    _entry(
+        'pub-traffic-am-ca-d11-2',
+        'San Diego — (C002) SR-163 : Just South Of I-8',
+        'San Diego',
+        'United States',
+        'North America',
+        'Caltrans District 11',
+        'https://wzmedia.dot.ca.gov/D11/C002_SB_163_JSO_Rte_8.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d11/cctv/image/c002sr163justsouthofi8/c002sr163justsouthofi8.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public traffic camera (Caltrans)',
+        tags='traffic highway road San Diego United States hls live video stream',
+    ),
+    _entry(
+        'pub-traffic-am-ca-d3-5',
+        'Sacramento — Hwy 5 at Seamas',
+        'Sacramento',
+        'United States',
+        'North America',
+        'Caltrans District 3',
+        'https://wzmedia.dot.ca.gov/D3/5_Seamas_Ave_JNO_SAC5_SB.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d3/cctv/image/hwy5atseamas/hwy5atseamas.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public traffic camera (Caltrans)',
+        tags='traffic highway road Sacramento United States hls live video stream',
+    ),
+    _entry(
+        'pub-traffic-am-ia-59675748',
+        'Sioux City — SC - I-29 @ MM 145.7 (S of RR Bridge)',
+        'Sioux City',
+        'United States',
+        'North America',
+        'Iowa DOT 511',
+        'https://video.iowadot.gov/hls/siouxcity/sctv28lb/playlist.m3u8',
+        snapshot_url='https://atmsqf.iowadot.gov/SNAPSHOTS/PUBLIC/Metro/sctv28hd.jpeg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public traffic camera (Iowa DOT)',
+        tags='traffic highway road Sioux City United States hls live video stream',
+    ),
+    _entry(
+        'pub-traffic-am-ia-59675191',
+        'Iowa City — IC - I-80 @ MM 227.6 (Y Ave)',
+        'Iowa City',
+        'United States',
+        'North America',
+        'Iowa DOT 511',
+        'https://video.iowadot.gov/hls/cedarrapids/ictv26lb/playlist.m3u8',
+        snapshot_url='https://atmsqf.iowadot.gov/SNAPSHOTS/PUBLIC/Metro/ictv26hd.jpeg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public traffic camera (Iowa DOT)',
+        tags='traffic highway road Iowa City United States hls live video stream',
+    ),
+    _entry(
+        'pub-traffic-am-de-ncam154',
+        'Wilmington — MD AVE @ I-95 NB EXIT',
+        'Wilmington',
+        'United States',
+        'North America',
+        'DelDOT (Delaware DOT)',
+        'https://video.deldot.gov:443/live/NCAM154.stream/playlist.m3u8',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public traffic camera (DelDOT)',
+        tags='traffic highway road Wilmington United States hls live video stream',
+    ),
+    _entry(
+        'pub-traffic-am-atx-229',
+        'Austin — Ben White Blvd Svrd / Lamar Blvd Svrd',
+        'Austin',
+        'United States',
+        'North America',
+        'City of Austin Transportation',
+        'https://cctv.austinmobility.io/image/229.jpg',
+        category='traffic',
+        attribution='Official public traffic camera (City of Austin Open Data)',
+        tags='traffic highway road Austin United States',
+    ),
+    _entry(
+        'pub-traffic-am-atx-245',
+        'Austin — Lamar Blvd / Lamar Square Dr',
+        'Austin',
+        'United States',
+        'North America',
+        'City of Austin Transportation',
+        'https://cctv.austinmobility.io/image/245.jpg',
+        category='traffic',
+        attribution='Official public traffic camera (City of Austin Open Data)',
+        tags='traffic highway road Austin United States',
+    ),
+    _entry(
+        'pub-traffic-am-sea-cmr-0322',
+        'Seattle — 24th Ave NW & NW Market St',
+        'Seattle',
+        'United States',
+        'North America',
+        'Seattle DOT (SDOT)',
+        'https://www.seattle.gov/trafficcams/images/24_NW_Market_EW.jpg',
+        category='traffic',
+        attribution='Official public traffic camera (Seattle DOT)',
+        tags='traffic highway road Seattle United States',
+    ),
+    _entry(
+        'pub-traffic-am-sea-cmr-0325',
+        'Seattle — 35th Ave SW & SW Barton St',
+        'Seattle',
+        'United States',
+        'North America',
+        'Seattle DOT (SDOT)',
+        'https://www.seattle.gov/trafficcams/images/35_SW_Barton_EW.jpg',
+        category='traffic',
+        attribution='Official public traffic camera (Seattle DOT)',
+        tags='traffic highway road Seattle United States',
+    ),
+    _entry(
+        'pub-traffic-am-fl511-4852',
+        'Sarasota — US-41 & Bee Ridge Rd',
+        'Sarasota',
+        'United States',
+        'North America',
+        'Florida DOT (FL511)',
+        'https://fl511.com/map/Cctv/4852',
+        category='traffic',
+        attribution='Official public traffic camera (Florida DOT / FL511)',
+        tags='traffic highway road Sarasota United States',
+    ),
+    _entry(
+        'pub-traffic-am-fl511-4917',
+        'Sarasota — US-41 Business & Miami Ave W',
+        'Sarasota',
+        'United States',
+        'North America',
+        'Florida DOT (FL511)',
+        'https://fl511.com/map/Cctv/4917',
+        category='traffic',
+        attribution='Official public traffic camera (Florida DOT / FL511)',
+        tags='traffic highway road Sarasota United States',
+    ),
+    _entry(
+        'pub-traffic-am-511ga-11148',
+        'Atlanta — ATL-0602: SR 13 at Lenox Rd / Cheshire Bridge Rd (Atlanta)',
+        'Atlanta',
+        'United States',
+        'North America',
+        'Georgia DOT (511GA)',
+        'https://511ga.org/map/Cctv/18558',
+        category='traffic',
+        attribution='Official public traffic camera (Georgia DOT / 511GA)',
+        tags='traffic highway road Atlanta United States',
+    ),
+    _entry(
+        'pub-traffic-am-511ga-11226',
+        'Atlanta — ATL-0608: SR 10/Freedom Pkwy at Boulevard (Atlanta)',
+        'Atlanta',
+        'United States',
+        'North America',
+        'Georgia DOT (511GA)',
+        'https://511ga.org/map/Cctv/18636',
+        category='traffic',
+        attribution='Official public traffic camera (Georgia DOT / 511GA)',
+        tags='traffic highway road Atlanta United States',
+    ),
+    _entry(
+        'pub-traffic-am-nvroads-7297',
+        'Las Vegas — I-11 SB & I-15',
+        'Las Vegas',
+        'United States',
+        'North America',
+        'Nevada DOT (NVroads)',
+        'https://d1wse5.its.nv.gov:443/vegasxcd05/64b1b051-7239-4fff-ae04-57949ef9f13f_lvflirxcd05_public.stream/playlist.m3u8',
+        snapshot_url='https://www.nvroads.com/map/Cctv/7297',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public traffic camera (Nevada DOT / NVroads)',
+        tags='traffic highway road Las Vegas United States hls live video stream',
+    ),
+    _entry(
+        'pub-traffic-am-nvroads-7319',
+        'Las Vegas — I-15 SB & Symphony Low',
+        'Las Vegas',
+        'United States',
+        'North America',
+        'Nevada DOT (NVroads)',
+        'https://d1wse5.its.nv.gov:443/vegasxcd05/cebd77fb-f006-4fdd-916b-b6c09d37e2e9_lvflirxcd05_public.stream/playlist.m3u8',
+        snapshot_url='https://www.nvroads.com/map/Cctv/7319',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public traffic camera (Nevada DOT / NVroads)',
+        tags='traffic highway road Las Vegas United States hls live video stream',
+    ),
+    _entry(
+        'pub-traffic-am-511la-173',
+        'New Orleans — US-90B Eastbank HOV Ramp (Magnolia)',
+        'New Orleans',
+        'United States',
+        'North America',
+        'Louisiana DOTD (511LA)',
+        'https://ITSStreamingNO.dotd.la.gov/public/nor-cam-072.streams/playlist.m3u8',
+        snapshot_url='https://www.511la.org/map/Cctv/196',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public traffic camera (Louisiana DOTD / 511LA)',
+        tags='traffic highway road New Orleans United States hls live video stream',
+    ),
+    _entry(
+        'pub-traffic-am-511la-220',
+        'New Orleans — US-90B at Terry Parkway',
+        'New Orleans',
+        'United States',
+        'North America',
+        'Louisiana DOTD (511LA)',
+        'https://ITSStreamingNO.dotd.la.gov/public/nor-cam-082.streams/playlist.m3u8',
+        snapshot_url='https://www.511la.org/map/Cctv/277',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public traffic camera (Louisiana DOTD / 511LA)',
+        tags='traffic highway road New Orleans United States hls live video stream',
+    ),
+    _entry(
+        'pub-traffic-am-511pa-2940',
+        'Philadelphia — I-476 & I-76 Valley Forge',
+        'Philadelphia',
+        'United States',
+        'North America',
+        'PennDOT (511PA)',
+        'https://www.511pa.com/map/Cctv/4989',
+        category='traffic',
+        attribution='Official public traffic camera (PennDOT / 511PA)',
+        tags='traffic highway road Philadelphia United States',
+    ),
+    _entry(
+        'pub-traffic-am-az511-711',
+        'Safford — I-10 @Dragoon',
+        'Safford',
+        'United States',
+        'North America',
+        'Arizona DOT (AZ511)',
+        'https://az511.com/map/Cctv/769',
+        category='traffic',
+        attribution='Official public traffic camera (Arizona DOT / AZ511)',
+        tags='traffic highway road Safford United States',
+    ),
+    _entry(
+        'pub-traffic-am-511on-142',
+        'Essex — Highway 401 near Concession Road 10',
+        'Essex',
+        'Canada',
+        'North America',
+        'Ontario 511 (MTO)',
+        'https://511on.ca/map/Cctv/409',
+        category='traffic',
+        attribution='Official public traffic camera (Ontario 511 / MTO)',
+        tags='traffic highway road Essex Canada',
+    ),
+    _entry(
+        'pub-traffic-am-511on-143',
+        'Chatham-Kent — Highway 401 at Tilbury ONRoute',
+        'Chatham-Kent',
+        'Canada',
+        'North America',
+        'Ontario 511 (MTO)',
+        'https://511on.ca/map/Cctv/412',
+        category='traffic',
+        attribution='Official public traffic camera (Ontario 511 / MTO)',
+        tags='traffic highway road Chatham-Kent Canada',
+    ),
+    _entry(
+        'pub-traffic-am-511ab-203',
+        'Calgary — Memorial Drive / Edmonton Trail NE',
+        'Calgary',
+        'Canada',
+        'North America',
+        'Alberta 511',
+        'https://511.alberta.ca/map/Cctv/428',
+        category='traffic',
+        attribution='Official public traffic camera (Alberta 511)',
+        tags='traffic highway road Calgary Canada',
+    ),
+    _entry(
+        'pub-traffic-am-bc-275',
+        'Vancouver — Port Mann Bridge - E',
+        'Vancouver',
+        'Canada',
+        'North America',
+        'DriveBC (BC Ministry of Transportation)',
+        'https://www.drivebc.ca/images/275.jpg',
+        category='traffic',
+        attribution='Official public traffic camera (DriveBC)',
+        tags='traffic highway road Vancouver Canada',
+    ),
+    _entry(
+        'pub-traffic-am-bc-251',
+        'Southern Interior — Pennask Summit - W',
+        'Southern Interior',
+        'Canada',
+        'North America',
+        'DriveBC (BC Ministry of Transportation)',
+        'https://www.drivebc.ca/images/251.jpg',
+        category='traffic',
+        attribution='Official public traffic camera (DriveBC)',
+        tags='traffic highway road Southern Interior Canada',
+    ),
+    _entry(
+        'pub-traffic-am-bc-149',
+        'Southern Interior — WR Bennett Bridge 07',
+        'Southern Interior',
+        'Canada',
+        'North America',
+        'DriveBC (BC Ministry of Transportation)',
+        'https://www.drivebc.ca/images/149.jpg',
+        category='traffic',
+        attribution='Official public traffic camera (DriveBC)',
+        tags='traffic highway road Southern Interior Canada',
+    ),
+    _entry(
+        'pub-traffic-am-yyc-loc0',
+        'Calgary — Glenmore Trail / Macleod Trail S',
+        'Calgary',
+        'Canada',
+        'North America',
+        'City of Calgary Open Data',
+        'https://trafficcam.calgary.ca/loc0.jpg',
+        category='traffic',
+        attribution='Official public traffic camera (City of Calgary Open Data)',
+        tags='traffic highway road Calgary Canada',
+    ),
+    _entry(
+        'pub-traffic-am-yyc-loc101',
+        'Calgary — Macleod Trail S / 162 Avenue SE (West intersection)',
+        'Calgary',
+        'Canada',
+        'North America',
+        'City of Calgary Open Data',
+        'https://trafficcam.calgary.ca/loc101.jpg',
+        category='traffic',
+        attribution='Official public traffic camera (City of Calgary Open Data)',
+        tags='traffic highway road Calgary Canada',
+    ),
+    _entry(
+        'pub-traffic-am-yyz-8001',
+        'Toronto — York St & Bremner Blvd / Raptors Way',
+        'Toronto',
+        'Canada',
+        'North America',
+        'City of Toronto Open Data',
+        'https://opendata.toronto.ca/transportation/tmc/rescucameraimages/CameraImages/loc8001.jpg',
+        category='traffic',
+        attribution='Official public traffic camera (City of Toronto Open Data)',
+        tags='traffic highway road Toronto Canada',
+    ),
+    _entry(
+        'pub-traffic-am-yyz-8004',
+        'Toronto — University Ave & Front St W / York St',
+        'Toronto',
+        'Canada',
+        'North America',
+        'City of Toronto Open Data',
+        'https://opendata.toronto.ca/transportation/tmc/rescucameraimages/CameraImages/loc8004.jpg',
+        category='traffic',
+        attribution='Official public traffic camera (City of Toronto Open Data)',
+        tags='traffic highway road Toronto Canada',
+    ),
+    _entry(
+        'pub-traffic-am-br-sp-dutra-230',
+        'São Paulo — Via Dutra BR-116 KM 230',
+        'São Paulo',
+        'Brazil',
+        'South America',
+        'Motiva Rodovias (CCR RioSP)',
+        'https://dlziwpy8wmigq.cloudfront.net/out/v1/e664a9b9ae1d4de38ac33c70857a1371/CMAF_HLS/index.m3u8',
+        snapshot_url='https://rodovias.motiva.com.br/content/dam/conteudo-multicanal/rodovias/conteudo/pt/cameras/riosp/images/br116km230sp.png',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public highway traffic camera (Motiva Rodovias / CCR RioSP)',
+        tags='traffic highway road São Paulo Brazil hls live video stream',
+    ),
+    _entry(
+        'pub-traffic-am-br-gru-dutra-210',
+        'Guarulhos — Via Dutra BR-116 KM 210',
+        'Guarulhos',
+        'Brazil',
+        'South America',
+        'Motiva Rodovias (CCR RioSP)',
+        'https://dlziwpy8wmigq.cloudfront.net/out/v1/3cda6b49f31b4e129cb917f78bf36c26/CMAF_HLS/index.m3u8',
+        snapshot_url='https://rodovias.motiva.com.br/content/dam/conteudo-multicanal/rodovias/conteudo/pt/cameras/riosp/images/br116km210sp.png',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public highway traffic camera (Motiva Rodovias / CCR RioSP)',
+        tags='traffic highway road Guarulhos Brazil hls live video stream',
+    ),
+    _entry(
+        'pub-traffic-am-br-sjc-dutra-156',
+        'São José dos Campos — Via Dutra BR-116 KM 156',
+        'São José dos Campos',
+        'Brazil',
+        'South America',
+        'Motiva Rodovias (CCR RioSP)',
+        'https://dlziwpy8wmigq.cloudfront.net/out/v1/0fc685c0aa5c468687bbd6c0f751edd6/CMAF_HLS/index.m3u8',
+        snapshot_url='https://rodovias.motiva.com.br/content/dam/conteudo-multicanal/rodovias/conteudo/pt/cameras/riosp/images/br116km156sp.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public highway traffic camera (Motiva Rodovias / CCR RioSP)',
+        tags='traffic highway road São José dos Campos Brazil hls live video stream',
+    ),
+    _entry(
+        'pub-traffic-am-br-rj-dutra-224',
+        'Paracambi (Rio Metro) — Via Dutra BR-116 KM 224',
+        'Rio de Janeiro',
+        'Brazil',
+        'South America',
+        'Motiva Rodovias (CCR RioSP)',
+        'https://dlziwpy8wmigq.cloudfront.net/out/v1/4e01de7aff184385a6a4cff8524c742f/CMAF_HLS/index.m3u8',
+        snapshot_url='https://rodovias.motiva.com.br/content/dam/conteudo-multicanal/rodovias/conteudo/pt/cameras/riosp/images/br116km224rj.png',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public highway traffic camera (Motiva Rodovias / CCR RioSP)',
+        tags='traffic highway road Rio de Janeiro Brazil hls live video stream',
+    ),
+    _entry(
+        'pub-traffic-am-br-rj-dutra-315',
+        'Itatiaia — Via Dutra BR-116 KM 315',
+        'Itatiaia',
+        'Brazil',
+        'South America',
+        'Motiva Rodovias (CCR RioSP)',
+        'https://d3b8201cy0qzzb.cloudfront.net/out/v1/12d7e2e551894165a5e2d08fc2b58b20/CMAF_HLS/index.m3u8',
+        snapshot_url='https://rodovias.motiva.com.br/content/dam/conteudo-multicanal/rodovias/conteudo/pt/cameras/riosp/images/br116km315rj.png',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public highway traffic camera (Motiva Rodovias / CCR RioSP)',
+        tags='traffic highway road Itatiaia Brazil hls live video stream',
+    ),
+    _entry(
+        'pub-traffic-am-br-tau-dutra-100',
+        'Taubaté — Via Dutra BR-116 KM 100',
+        'Taubaté',
+        'Brazil',
+        'South America',
+        'Motiva Rodovias (CCR RioSP)',
+        'https://dlziwpy8wmigq.cloudfront.net/out/v1/e324b6a41320417c9e63b06835fd3a5f/CMAF_HLS/index.m3u8',
+        snapshot_url='https://rodovias.motiva.com.br/content/dam/conteudo-multicanal/rodovias/conteudo/pt/cameras/riosp/images/br116km100sp.png',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public highway traffic camera (Motiva Rodovias / CCR RioSP)',
+        tags='traffic highway road Taubaté Brazil hls live video stream',
+    ),
+    _entry(
+        'pub-traffic-apac-hk-cross-harbour-tunnel',
+        'Hong Kong — Cross-Harbour Tunnel (Wan Chai)',
+        'Hong Kong',
+        'Hong Kong',
+        'Asia',
+        'Hong Kong Transport Department',
+        'https://tdcctv.data.one.gov.hk/H207F.JPG',
+        category='traffic',
+        attribution='Official public traffic camera — Transport Department, HKSAR Government',
+        tags='traffic highway road Hong Kong Hong Kong',
+    ),
+    _entry(
+        'pub-traffic-apac-hk-connaught-central',
+        'Hong Kong — Connaught Road Central (Exchange Square)',
+        'Hong Kong',
+        'Hong Kong',
+        'Asia',
+        'Hong Kong Transport Department',
+        'https://tdcctv.data.one.gov.hk/H106F.JPG',
+        category='traffic',
+        attribution='Official public traffic camera — Transport Department, HKSAR Government',
+        tags='traffic highway road Hong Kong Hong Kong',
+    ),
+    _entry(
+        'pub-traffic-apac-hk-shun-tak-central',
+        'Hong Kong — Connaught Road Central (Shun Tak Centre)',
+        'Hong Kong',
+        'Hong Kong',
+        'Asia',
+        'Hong Kong Transport Department',
+        'https://tdcctv.data.one.gov.hk/H110F.JPG',
+        category='traffic',
+        attribution='Official public traffic camera — Transport Department, HKSAR Government',
+        tags='traffic highway road Hong Kong Hong Kong',
+    ),
+    _entry(
+        'pub-traffic-apac-hk-gloucester-wanchai',
+        'Hong Kong — Gloucester Road (Wan Chai Interchange)',
+        'Hong Kong',
+        'Hong Kong',
+        'Asia',
+        'Hong Kong Transport Department',
+        'https://tdcctv.data.one.gov.hk/H215F.JPG',
+        category='traffic',
+        attribution='Official public traffic camera — Transport Department, HKSAR Government',
+        tags='traffic highway road Hong Kong Hong Kong',
+    ),
+    _entry(
+        'pub-traffic-apac-hk-causeway-bay',
+        'Hong Kong — Causeway Road (Victoria Park)',
+        'Hong Kong',
+        'Hong Kong',
+        'Asia',
+        'Hong Kong Transport Department',
+        'https://tdcctv.data.one.gov.hk/H305F.JPG',
+        category='traffic',
+        attribution='Official public traffic camera — Transport Department, HKSAR Government',
+        tags='traffic highway road Hong Kong Hong Kong',
+    ),
+    _entry(
+        'pub-traffic-apac-hk-island-eastern-corridor',
+        'Hong Kong — Island Eastern Corridor (Quarry Bay)',
+        'Hong Kong',
+        'Hong Kong',
+        'Asia',
+        'Hong Kong Transport Department',
+        'https://tdcctv.data.one.gov.hk/H803F.JPG',
+        category='traffic',
+        attribution='Official public traffic camera — Transport Department, HKSAR Government',
+        tags='traffic highway road Hong Kong Hong Kong',
+    ),
+    _entry(
+        'pub-traffic-apac-jp-niigata-nishi-ic',
+        'Niigata — National Route 116 Niigata-Nishi IC',
+        'Niigata',
+        'Japan',
+        'Asia',
+        'MLIT Niigata National Highway Office / Niigata Prefecture',
+        'https://www.live-cam.pref.niigata.jp/camera/pc/721401.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — MLIT Hokuriku / Niigata Prefecture',
+        tags='traffic highway road Niigata Japan',
+    ),
+    _entry(
+        'pub-traffic-apac-jp-yuzawa-route17-ic',
+        'Yuzawa — National Route 17 Yuzawa IC Entrance',
+        'Yuzawa',
+        'Japan',
+        'Asia',
+        'MLIT Nagaoka National Highway Office / Niigata Prefecture',
+        'https://www.live-cam.pref.niigata.jp/camera/pc/932008.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — MLIT Hokuriku / Niigata Prefecture',
+        tags='traffic highway road Yuzawa Japan',
+    ),
+    _entry(
+        'pub-traffic-apac-jp-kanetsu-yuzawa',
+        'Yuzawa — Kan-Etsu Expressway Traffic',
+        'Yuzawa',
+        'Japan',
+        'Asia',
+        'Niigata Prefecture / NEXCO East',
+        'https://www.live-cam.pref.niigata.jp/camera/pc/cam_kanetu_yuzawabashi.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Niigata Prefectural Government',
+        tags='traffic highway road Yuzawa Japan',
+    ),
+    _entry(
+        'pub-traffic-apac-jp-joetsu-route253',
+        'Joetsu — National Route 253 Hondo Traffic',
+        'Joetsu',
+        'Japan',
+        'Asia',
+        'Niigata Prefecture Civil Engineering Department',
+        'https://www.live-cam.pref.niigata.jp/camera/pc/hondou.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Niigata Prefectural Government',
+        tags='traffic highway road Joetsu Japan',
+    ),
+    _entry(
+        'pub-traffic-apac-jp-nagaoka-route351',
+        'Nagaoka — National Route 351 Kitanigoro Traffic',
+        'Nagaoka',
+        'Japan',
+        'Asia',
+        'Niigata Prefecture Civil Engineering Department',
+        'https://www.live-cam.pref.niigata.jp/camera/pc/kitanigoro.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Niigata Prefectural Government',
+        tags='traffic highway road Nagaoka Japan',
+    ),
+    _entry(
+        'pub-traffic-apac-au-sydney-harbour-bridge',
+        'Sydney — Sydney Harbour Bridge (South)',
+        'Sydney',
+        'Australia',
+        'Oceania',
+        'Transport for NSW (Live Traffic NSW)',
+        'https://webcams.transport.nsw.gov.au/livetraffic-webcams/cameras/sydney_harbour_bridge_south.jpeg',
+        category='traffic',
+        attribution='Official public traffic camera — Transport for NSW',
+        tags='traffic highway road Sydney Australia',
+    ),
+    _entry(
+        'pub-traffic-apac-au-sydney-cahill-expy',
+        'Sydney — Cahill Expressway Traffic',
+        'Sydney',
+        'Australia',
+        'Oceania',
+        'Transport for NSW (Live Traffic NSW)',
+        'https://webcams.transport.nsw.gov.au/livetraffic-webcams/cameras/cahill_expressway_sydney_.jpeg',
+        category='traffic',
+        attribution='Official public traffic camera — Transport for NSW',
+        tags='traffic highway road Sydney Australia',
+    ),
+    _entry(
+        'pub-traffic-apac-au-sydney-anzac-bridge',
+        'Sydney — Anzac Bridge (Eastbound)',
+        'Sydney',
+        'Australia',
+        'Oceania',
+        'Transport for NSW (Live Traffic NSW)',
+        'https://webcams.transport.nsw.gov.au/livetraffic-webcams/cameras/anzac_bridge_eastbound.jpeg',
+        category='traffic',
+        attribution='Official public traffic camera — Transport for NSW',
+        tags='traffic highway road Sydney Australia',
+    ),
+    _entry(
+        'pub-traffic-apac-au-sydney-warringah-fwy',
+        'Sydney — Warringah Freeway (North Sydney)',
+        'Sydney',
+        'Australia',
+        'Oceania',
+        'Transport for NSW (Live Traffic NSW)',
+        'https://webcams.transport.nsw.gov.au/livetraffic-webcams/cameras/warringah_freeway_north_sydney.jpeg',
+        category='traffic',
+        attribution='Official public traffic camera — Transport for NSW',
+        tags='traffic highway road Sydney Australia',
+    ),
+    _entry(
+        'pub-traffic-apac-au-wollongong-princes-hwy',
+        'Wollongong — Princes Highway Traffic',
+        'Wollongong',
+        'Australia',
+        'Oceania',
+        'Transport for NSW (Live Traffic NSW)',
+        'https://webcams.transport.nsw.gov.au/livetraffic-webcams/cameras/princes_highway_wollongong.jpeg',
+        category='traffic',
+        attribution='Official public traffic camera — Transport for NSW',
+        tags='traffic highway road Wollongong Australia',
+    ),
+    _entry(
+        'pub-traffic-apac-au-brisbane-centenary-bridge',
+        'Brisbane — Centenary Highway Bridge (Brisbane River)',
+        'Brisbane',
+        'Australia',
+        'Oceania',
+        'Queensland TMR (QLDTraffic)',
+        'https://cameras.qldtraffic.qld.gov.au/Metropolitan/MRMETRO-1226.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Queensland Department of Transport and Main Roads',
+        tags='traffic highway road Brisbane Australia',
+    ),
+    _entry(
+        'pub-traffic-apac-au-gold-coast-m1-robina',
+        'Gold Coast — Pacific Motorway M1 (Robina)',
+        'Gold Coast',
+        'Australia',
+        'Oceania',
+        'Queensland TMR (QLDTraffic)',
+        'https://cameras.qldtraffic.qld.gov.au/Gold_Coast/Robina_Parkway_EXIT_82_Pacific_Motorway_NORTH.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Queensland Department of Transport and Main Roads',
+        tags='traffic highway road Gold Coast Australia',
+    ),
+    _entry(
+        'pub-traffic-apac-au-brisbane-houghton-bridge',
+        'Brisbane — Houghton Highway Bridge (Brighton)',
+        'Brisbane',
+        'Australia',
+        'Oceania',
+        'Queensland TMR (QLDTraffic)',
+        'https://cameras.qldtraffic.qld.gov.au/Metropolitan/TSD-42738-Brighton_Houghton_Hwy_Sth.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Queensland Department of Transport and Main Roads',
+        tags='traffic highway road Brisbane Australia',
+    ),
+    _entry(
+        'pub-traffic-apac-au-hobart-tasman-bridge',
+        'Hobart — Tasman Bridge Traffic',
+        'Hobart',
+        'Australia',
+        'Oceania',
+        'Transport Tasmania (Department of State Growth)',
+        'https://www.transport.tas.gov.au/__traffic_updates/204_Tasman_Bridge.jpeg',
+        category='traffic',
+        attribution='Official public traffic camera — Tasmanian Government',
+        tags='traffic highway road Hobart Australia',
+    ),
+    _entry(
+        'pub-traffic-apac-au-hobart-railway-roundabout',
+        'Hobart — Railway Roundabout Traffic',
+        'Hobart',
+        'Australia',
+        'Oceania',
+        'Transport Tasmania (Department of State Growth)',
+        'https://www.transport.tas.gov.au/__traffic_updates/122_ABC_Roundabout.jpeg',
+        category='traffic',
+        attribution='Official public traffic camera — Tasmanian Government',
+        tags='traffic highway road Hobart Australia',
+    ),
+    _entry(
+        'pub-traffic-apac-nz-auckland-sh1-onewa',
+        'Auckland — SH1 Northern Motorway (Onewa Rd)',
+        'Auckland',
+        'New Zealand',
+        'Oceania',
+        'Waka Kotahi NZ Transport Agency',
+        'https://www.trafficnz.info/camera/50.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Waka Kotahi NZTA',
+        tags='traffic highway road Auckland New Zealand',
+    ),
+    _entry(
+        'pub-traffic-apac-nz-wellington-sh1-ngauranga',
+        'Wellington — SH1 Ngauranga Gorge Traffic',
+        'Wellington',
+        'New Zealand',
+        'Oceania',
+        'Waka Kotahi NZ Transport Agency',
+        'https://www.trafficnz.info/camera/228.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Waka Kotahi NZTA',
+        tags='traffic highway road Wellington New Zealand',
+    ),
+    _entry(
+        'pub-traffic-apac-nz-christchurch-sh1-russley',
+        'Christchurch — SH1 Memorial Ave Overbridge',
+        'Christchurch',
+        'New Zealand',
+        'Oceania',
+        'Waka Kotahi NZ Transport Agency',
+        'https://www.trafficnz.info/camera/709.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Waka Kotahi NZTA',
+        tags='traffic highway road Christchurch New Zealand',
+    ),
+    _entry(
+        'pub-traffic-apac-nz-queenstown-sh6a',
+        'Queenstown — SH6A Stanley Street Traffic',
+        'Queenstown',
+        'New Zealand',
+        'Oceania',
+        'Waka Kotahi NZ Transport Agency',
+        'https://www.trafficnz.info/camera/621.jpg',
+        category='traffic',
+        attribution='Official public traffic camera — Waka Kotahi NZTA',
+        tags='traffic highway road Queenstown New Zealand',
+    ),
+    _entry(
+        'pub-traffic-apac-za-capetown-n2',
+        'Cape Town — N2 Highway Traffic (201B)',
+        'Cape Town',
+        'South Africa',
+        'Africa & Middle East',
+        'SANRAL i-TRAFFIC Western Cape',
+        'https://www.i-traffic.co.za/map/Cctv/1--4',
+        category='traffic',
+        attribution='Official public traffic camera — SANRAL i-TRAFFIC',
+        tags='traffic highway road Cape Town South Africa',
+    ),
+    _entry(
+        'pub-traffic-apac-za-capetown-m5',
+        'Cape Town — M5 Highway Traffic (504)',
+        'Cape Town',
+        'South Africa',
+        'Africa & Middle East',
+        'SANRAL i-TRAFFIC Western Cape',
+        'https://www.i-traffic.co.za/map/Cctv/100--4',
+        category='traffic',
+        attribution='Official public traffic camera — SANRAL i-TRAFFIC',
+        tags='traffic highway road Cape Town South Africa',
+    ),
+    _entry(
+        'pub-traffic-apac-za-capetown-r300',
+        'Cape Town — R300 Ring Road Traffic (306E)',
+        'Cape Town',
+        'South Africa',
+        'Africa & Middle East',
+        'SANRAL i-TRAFFIC Western Cape',
+        'https://www.i-traffic.co.za/map/Cctv/10--4',
+        category='traffic',
+        attribution='Official public traffic camera — SANRAL i-TRAFFIC',
+        tags='traffic highway road Cape Town South Africa',
+    ),
+    _entry(
+        'pub-traffic-apac-za-johannesburg-n1',
+        'Johannesburg — N1 Highway Traffic (042)',
+        'Johannesburg',
+        'South Africa',
+        'Africa & Middle East',
+        'SANRAL i-TRAFFIC Gauteng',
+        'https://www.i-traffic.co.za/map/Cctv/119--2',
+        category='traffic',
+        attribution='Official public traffic camera — SANRAL i-TRAFFIC',
+        tags='traffic highway road Johannesburg South Africa',
+    ),
+    _entry(
+        'pub-traffic-apac-za-johannesburg-n12',
+        'Johannesburg — N12 Highway Traffic (711)',
+        'Johannesburg',
+        'South Africa',
+        'Africa & Middle East',
+        'SANRAL i-TRAFFIC Gauteng',
+        'https://www.i-traffic.co.za/map/Cctv/1010--2',
+        category='traffic',
+        attribution='Official public traffic camera — SANRAL i-TRAFFIC',
+        tags='traffic highway road Johannesburg South Africa',
+    ),
+    _entry(
+        'pub-traffic-apac-za-pretoria-n1',
+        'Pretoria — N1 Highway Traffic (212)',
+        'Pretoria',
+        'South Africa',
+        'Africa & Middle East',
+        'SANRAL i-TRAFFIC Gauteng',
+        'https://www.i-traffic.co.za/map/Cctv/102--2',
+        category='traffic',
+        attribution='Official public traffic camera — SANRAL i-TRAFFIC',
+        tags='traffic highway road Pretoria South Africa',
+    ),
+    _entry(
+        'pub-traffic-apac-za-durban-n2-401',
+        'Durban — N2 Highway Traffic (401)',
+        'Durban',
+        'South Africa',
+        'Africa & Middle East',
+        'SANRAL i-TRAFFIC KwaZulu-Natal',
+        'https://www.i-traffic.co.za/map/Cctv/1--3',
+        category='traffic',
+        attribution='Official public traffic camera — SANRAL i-TRAFFIC',
+        tags='traffic highway road Durban South Africa',
+    ),
+    _entry(
+        'pub-traffic-apac-za-durban-n2-036',
+        'Durban — N2 North Highway Traffic (036)',
+        'Durban',
+        'South Africa',
+        'Africa & Middle East',
+        'SANRAL i-TRAFFIC KwaZulu-Natal',
+        'https://www.i-traffic.co.za/map/Cctv/100--3',
+        category='traffic',
+        attribution='Official public traffic camera — SANRAL i-TRAFFIC',
+        tags='traffic highway road Durban South Africa',
+    ),
+    _entry(
+        'pub-traffic-apac-za-gqeberha-n2',
+        'Gqeberha — N2 Eastbound Traffic (1101A)',
+        'Gqeberha',
+        'South Africa',
+        'Africa & Middle East',
+        'SANRAL i-TRAFFIC Eastern Cape',
+        'https://www.i-traffic.co.za/map/Cctv/1--14',
+        category='traffic',
+        attribution='Official public traffic camera — SANRAL i-TRAFFIC',
+        tags='traffic highway road Gqeberha South Africa',
+    ),
+    _entry(
+        'pub-na-la-i5-hls',
+        'Los Angeles — I-5 Zoo Drive Live Stream',
+        'Los Angeles',
+        'United States',
+        'North America',
+        'Caltrans District 7',
+        'https://wzmedia.dot.ca.gov/D7/CCTV-31.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d7/cctv/image/i531zoodrive/i531zoodrive.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Public live HLS traffic stream (Caltrans D7 Open Data)',
+        tags='california la griffith park hls live video traffic',
+    ),
+    _entry(
+        'pub-na-seattle-i90',
+        'Seattle — I-90 & Downtown Approach',
+        'Seattle',
+        'United States',
+        'North America',
+        'WSDOT (Washington State DOT)',
+        'https://images.wsdot.wa.gov/nw/090vc00202.jpg',
+        category='traffic',
+        attribution='Public open-data traffic camera (WSDOT)',
+        tags='washington state pacific northwest traffic',
+    ),
+    _entry(
+        'pub-na-seattle-ferry',
+        'Bainbridge Island — Puget Sound Ferry Terminal',
+        'Bainbridge Island',
+        'United States',
+        'North America',
+        'WSDOT Ferries',
+        'https://images.wsdot.wa.gov/wsf/Bainbridge/Bainbridge.jpg',
+        category='traffic',
+        attribution='Public ferry terminal camera (WSDOT)',
+        tags='seattle washington puget sound ferry traffic',
+    ),
+    _entry(
+        'pub-eu-rovaniemi-arctic',
+        'Rovaniemi — Lapland Arctic Highway Traffic',
+        'Rovaniemi',
+        'Finland',
+        'Antarctica & Arctic',
+        'Fintraffic Digitraffic',
+        'https://weathercam.digitraffic.fi/C1450201.jpg',
+        category='traffic',
+        attribution='Public open-data weathercam (Fintraffic CC BY 4.0)',
+        tags='finland lapland arctic circle nordic traffic',
+    ),
+    # --- Verified Curated Live Video Streams (HLS & Live MP4) ---
+    _entry(
+        'pub-live-space-nasa-tv-public',
+        'NASA TV Public — Live Space & Mission Control (HLS)',
+        'Earth Orbit',
+        'Space',
+        'Space / Earth',
+        'NASA Public Media',
+        'https://ntv1.akamaized.net/hls/live/2014075/NASA-NTV1-HLS/master.m3u8',
+        snapshot_url='https://cdn.star.nesdis.noaa.gov/GOES16/ABI/FD/GEOCOLOR/678x678.jpg',
+        stream_type='hls',
+        category='space',
+        attribution='Official public live space broadcast (NASA TV HLS)',
+        tags='space earth orbit nasa iss mission control hls live video',
+    ),
+    _entry(
+        'pub-live-space-nasa-tv-media',
+        'NASA TV Media — Live Launches & Earth Views (HLS)',
+        'Earth Orbit',
+        'Space',
+        'Space / Earth',
+        'NASA Public Media',
+        'https://ntv2.akamaized.net/hls/live/2013923/NASA-NTV2-HLS/master.m3u8',
+        snapshot_url='https://cdn.star.nesdis.noaa.gov/GOES18/ABI/FD/GEOCOLOR/678x678.jpg',
+        stream_type='hls',
+        category='space',
+        attribution='Official public live space broadcast (NASA TV Media HLS)',
+        tags='space earth orbit nasa iss launch hls live video',
+    ),
+    _entry(
+        'pub-live-eu-uk-london-tower-bridge',
+        'London — Tower Bridge Approach Live Video',
+        'London',
+        'United Kingdom',
+        'Europe',
+        'Transport for London (TfL)',
+        'https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk/00001.03500.mp4',
+        snapshot_url='https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk/00001.03500.jpg',
+        stream_type='video',
+        category='traffic',
+        attribution='Official public live traffic video — Transport for London Open Data',
+        tags='london uk england tower bridge thames jamcam live video mp4 traffic',
+    ),
+    _entry(
+        'pub-live-eu-uk-london-westminster-bridge',
+        'London — Westminster Bridge Rd & Baylis Rd Live Video',
+        'London',
+        'United Kingdom',
+        'Europe',
+        'Transport for London (TfL)',
+        'https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk/00001.06510.mp4',
+        snapshot_url='https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk/00001.06510.jpg',
+        stream_type='video',
+        category='traffic',
+        attribution='Official public live traffic video — Transport for London Open Data',
+        tags='london uk england westminster bridge jamcam live video mp4 traffic',
+    ),
+    _entry(
+        'pub-live-eu-uk-london-waterloo',
+        'London — Waterloo Rd & Westminster Bridge Live Video',
+        'London',
+        'United Kingdom',
+        'Europe',
+        'Transport for London (TfL)',
+        'https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk/00001.04244.mp4',
+        snapshot_url='https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk/00001.04244.jpg',
+        stream_type='video',
+        category='traffic',
+        attribution='Official public live traffic video — Transport for London Open Data',
+        tags='london uk england waterloo westminster jamcam live video mp4 traffic',
+    ),
+    _entry(
+        'pub-live-eu-uk-london-trafalgar-greenwich',
+        'London — Trafalgar Rd & Greenwich Park Live Video',
+        'London',
+        'United Kingdom',
+        'Europe',
+        'Transport for London (TfL)',
+        'https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk/00001.03105.mp4',
+        snapshot_url='https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk/00001.03105.jpg',
+        stream_type='video',
+        category='traffic',
+        attribution='Official public live traffic video — Transport for London Open Data',
+        tags='london uk england greenwich trafalgar jamcam live video mp4 traffic',
+    ),
+    _entry(
+        'pub-live-eu-uk-london-victoria',
+        'London — Victoria Street & Wilton Rd Live Video',
+        'London',
+        'United Kingdom',
+        'Europe',
+        'Transport for London (TfL)',
+        'https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk/00001.06511.mp4',
+        snapshot_url='https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk/00001.06511.jpg',
+        stream_type='video',
+        category='traffic',
+        attribution='Official public live traffic video — Transport for London Open Data',
+        tags='london uk england victoria westminster jamcam live video mp4 traffic',
+    ),
+    _entry(
+        'pub-live-eu-uk-london-marble-arch',
+        'London — Marble Arch Live Traffic Video',
+        'London',
+        'United Kingdom',
+        'Europe',
+        'Transport for London (TfL)',
+        'https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk/00001.08850.mp4',
+        snapshot_url='https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk/00001.08850.jpg',
+        stream_type='video',
+        category='traffic',
+        attribution='Official public live traffic video — Transport for London Open Data',
+        tags='london uk england marble arch hyde park jamcam live video mp4 traffic',
+    ),
+    _entry(
+        'pub-live-eu-uk-london-camden',
+        'London — Camden High Street Live Traffic Video',
+        'London',
+        'United Kingdom',
+        'Europe',
+        'Transport for London (TfL)',
+        'https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk/00001.09551.mp4',
+        snapshot_url='https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk/00001.09551.jpg',
+        stream_type='video',
+        category='traffic',
+        attribution='Official public live traffic video — Transport for London Open Data',
+        tags='london uk england camden high street jamcam live video mp4 traffic',
+    ),
+    _entry(
+        'pub-live-eu-uk-london-blackfriars',
+        'London — Blackfriars Road & St George Live Video',
+        'London',
+        'United Kingdom',
+        'Europe',
+        'Transport for London (TfL)',
+        'https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk/00001.04245.mp4',
+        snapshot_url='https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk/00001.04245.jpg',
+        stream_type='video',
+        category='traffic',
+        attribution='Official public live traffic video — Transport for London Open Data',
+        tags='london uk england blackfriars southwark jamcam live video mp4 traffic',
+    ),
+    _entry(
+        'pub-live-na-ca-d1-52',
+        'Eureka — US-101 5th & R Street (Live HLS)',
+        'Eureka',
+        'United States',
+        'North America',
+        'Caltrans (D1)',
+        'https://wzmedia.dot.ca.gov/D1/eureka_5th_r_320x240.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d1/cctv/image/us101eureka5thrstreetlookingnorthc034/us101eureka5thrstreetlookingnorthc034.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Caltrans D1)',
+        tags='california usa eureka humboldt us101 d1 hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-ca-d1-88',
+        'Eureka — US-101 14th Street Northbound (Live HLS)',
+        'Eureka',
+        'United States',
+        'North America',
+        'Caltrans (D1)',
+        'https://wzmedia.dot.ca.gov/D1/eureka_14th_320x240.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d1/cctv/image/us101eureka14thlookingnorthc039/us101eureka14thlookingnorthc039.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Caltrans D1)',
+        tags='california usa eureka humboldt us101 d1 hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-ca-d3-1',
+        'Sacramento — I-5 at Pocket Road (Live HLS)',
+        'Sacramento',
+        'United States',
+        'North America',
+        'Caltrans (D3)',
+        'https://wzmedia.dot.ca.gov/D3/5_Pocket_Rd_OC_SAC5_SB.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d3/cctv/image/hwy5atpocket/hwy5atpocket.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Caltrans D3)',
+        tags='california usa sacramento i5 d3 hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-ca-d3-2',
+        'Sacramento — I-5 at Florin Road (Live HLS)',
+        'Sacramento',
+        'United States',
+        'North America',
+        'Caltrans (D3)',
+        'https://wzmedia.dot.ca.gov/D3/5_Florin_Rd_SAC5_MD.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d3/cctv/image/hwy5atflorin/hwy5atflorin.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Caltrans D3)',
+        tags='california usa sacramento i5 d3 hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-ca-d4-3',
+        'Antioch — SR-4 at Lone Tree Way (Live HLS)',
+        'Antioch',
+        'United States',
+        'North America',
+        'Caltrans (D4)',
+        'https://wzmedia.dot.ca.gov/D4/W4_at_Lone_Tree_Way.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d4/cctv/image/tv224sr4lonetreeway/tv224sr4lonetreeway.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Caltrans D4)',
+        tags='california usa san francisco bay area contra costa sr4 d4 hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-ca-d4-5',
+        'Walnut Creek — I-680 at North Main St (Live HLS)',
+        'Walnut Creek',
+        'United States',
+        'North America',
+        'Caltrans (D4)',
+        'https://wzmedia.dot.ca.gov/D4/S680_at_N_Main_St.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d4/cctv/image/tv216i680northmainstreet/tv216i680northmainstreet.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Caltrans D4)',
+        tags='california usa san francisco bay area i680 d4 hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-ca-d4-8',
+        'Emeryville — I-80 East Bay Approach (Live HLS)',
+        'Emeryville',
+        'United States',
+        'North America',
+        'Caltrans (D4)',
+        'https://wzmedia.dot.ca.gov/D4/E80_JWO_ASHBY_Av.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d4/cctv/image/tv516i80westofashbyavenue/tv516i80westofashbyavenue.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Caltrans D4)',
+        tags='california usa san francisco oakland bay bridge i80 d4 hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-ca-d5-1',
+        'Salinas — US-101 at North Main Street (Live HLS)',
+        'Salinas',
+        'United States',
+        'North America',
+        'Caltrans (D5)',
+        'https://wzmedia.dot.ca.gov/D5/101atMainSt-Route183.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d5/cctv/image/us101northmainstreet/us101northmainstreet.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Caltrans D5)',
+        tags='california usa monterey salinas central coast us101 d5 hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-ca-d5-2',
+        'San Luis Obispo — US-101 at Broad Street (Live HLS)',
+        'San Luis Obispo',
+        'United States',
+        'North America',
+        'Caltrans (D5)',
+        'https://wzmedia.dot.ca.gov/D5/101atBroadSt.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d5/cctv/image/us101broadstreet/us101broadstreet.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Caltrans D5)',
+        tags='california usa san luis obispo central coast us101 d5 hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-ca-d5-3',
+        'San Luis Obispo — US-101 Los Osos Valley Rd (Live HLS)',
+        'San Luis Obispo',
+        'United States',
+        'North America',
+        'Caltrans (D5)',
+        'https://wzmedia.dot.ca.gov/D5/101atLosOsosValleyRd.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d5/cctv/image/us101losososvalleyroad/us101losososvalleyroad.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Caltrans D5)',
+        tags='california usa san luis obispo central coast us101 d5 hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-ca-d6-1',
+        'Lebec — I-5 Grapevine Pass Shoulder (Live HLS)',
+        'Lebec',
+        'United States',
+        'North America',
+        'Caltrans (D6)',
+        'https://wzmedia.dot.ca.gov/D6/5_Truck_Esc_Ramp_Shoulder.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d6/cctv/image/ker5attruckescaperampshoulder/ker5attruckescaperampshoulder.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Caltrans D6)',
+        tags='california usa kern bakersfield fresno grapevine i5 d6 hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-ca-d6-2',
+        'Lebec — I-5 Grapevine Pass Median (Live HLS)',
+        'Lebec',
+        'United States',
+        'North America',
+        'Caltrans (D6)',
+        'https://wzmedia.dot.ca.gov/D6/5_Truck_Esc_Ramp_Median.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d6/cctv/image/ker5attruckescaperampmedian/ker5attruckescaperampmedian.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Caltrans D6)',
+        tags='california usa kern bakersfield fresno grapevine i5 d6 hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-ca-d7-196',
+        'Los Angeles — I-110 Cypress Park / Ave 26 (Live HLS)',
+        'Los Angeles',
+        'United States',
+        'North America',
+        'Caltrans (D7)',
+        'https://wzmedia.dot.ca.gov/D7/CCTV-196.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d7/cctv/image/i110196avenue26offramp/i110196avenue26offramp.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Caltrans D7)',
+        tags='california usa los angeles la i110 d7 hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-ca-d7-25',
+        'Los Angeles — I-5 Elysian Park / Meadowdale (Live HLS)',
+        'Los Angeles',
+        'United States',
+        'North America',
+        'Caltrans (D7)',
+        'https://wzmedia.dot.ca.gov/D7/CCTV-25.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d7/cctv/image/i525meadowdale/i525meadowdale.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Caltrans D7)',
+        tags='california usa los angeles la i5 d7 hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-ca-d8-1',
+        'Montclair — I-10 at LA County Line (Live HLS)',
+        'Montclair',
+        'United States',
+        'North America',
+        'Caltrans (D8)',
+        'https://wzmedia.dot.ca.gov/D8/LB-8_10_1.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d8/cctv/image/i1001lacountyline/i1001lacountyline.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Caltrans D8)',
+        tags='california usa san bernardino inland empire i10 d8 hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-ca-d8-4',
+        'Montclair — I-10 at Benson Avenue (Live HLS)',
+        'Montclair',
+        'United States',
+        'North America',
+        'Caltrans (D8)',
+        'https://wzmedia.dot.ca.gov/D8/LB-8_10_4.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d8/cctv/image/i1004bensonavenue/i1004bensonavenue.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Caltrans D8)',
+        tags='california usa san bernardino inland empire i10 d8 hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-ca-d10-2',
+        'Lathrop — I-5 Southbound Stockton Corridor (Live HLS)',
+        'Lathrop',
+        'United States',
+        'North America',
+        'Caltrans (D10)',
+        'https://wzmedia.dot.ca.gov/D10/SJ_SB5_NO_LathropRd.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d10/cctv/image/137sbi5nolathroprd/137sbi5nolathroprd.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Caltrans D10)',
+        tags='california usa stockton san joaquin central valley i5 d10 hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-ca-d10-3',
+        'Lathrop — I-5 at SR-120 Junction (Live HLS)',
+        'Lathrop',
+        'United States',
+        'North America',
+        'Caltrans (D10)',
+        'https://wzmedia.dot.ca.gov/D10/SJ_SB5_JctSr120.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d10/cctv/image/3sbi5junctionsr120/3sbi5junctionsr120.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Caltrans D10)',
+        tags='california usa stockton san joaquin sr120 i5 d10 hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-ca-d11-3',
+        'San Diego — SR-163 at I-8 Interchange (Live HLS)',
+        'San Diego',
+        'United States',
+        'North America',
+        'Caltrans (D11)',
+        'https://wzmedia.dot.ca.gov/D11/C003_NB_163_at_Rte_8.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d11/cctv/image/c003sr163i8/c003sr163i8.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Caltrans D11)',
+        tags='california usa san diego mission valley sr163 i8 d11 hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-ca-d12-2',
+        'Buena Park — SR-91 at Beach Blvd (Live HLS)',
+        'Buena Park',
+        'United States',
+        'North America',
+        'Caltrans (D12)',
+        'https://wzmedia.dot.ca.gov/D12/WB91BEACH.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d12/cctv/image/sr912beachboulevard/sr912beachboulevard.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Caltrans D12)',
+        tags='california usa orange county anaheim sr91 d12 hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-ca-d12-3',
+        'Orange — SR-57 at SR-22 Interchange (Live HLS)',
+        'Orange',
+        'United States',
+        'North America',
+        'Caltrans (D12)',
+        'https://wzmedia.dot.ca.gov/D12/NB57NO_RTE22.stream/playlist.m3u8',
+        snapshot_url='https://cwwp2.dot.ca.gov/data/d12/cctv/image/sr5712sr22/sr5712sr22.jpg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Caltrans D12)',
+        tags='california usa orange county anaheim sr57 sr22 d12 hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-nv-2',
+        'Reno — McCarran Blvd & Caughlin Pkwy (Live HLS)',
+        'Reno',
+        'United States',
+        'North America',
+        'Nevada DOT (NVroads)',
+        'https://d2wse2.its.nv.gov:443/renoxcd02/fb89196b-15dc-48fb-992e-030b7a325d34_hspflirxcd02_public.stream/playlist.m3u8',
+        snapshot_url='https://www.nvroads.com/map/Cctv/2',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Nevada DOT)',
+        tags='nevada nv reno tahoe usa hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-nv-623',
+        'Reno — McCarran Blvd & Lakeside Dr (Live HLS)',
+        'Reno',
+        'United States',
+        'North America',
+        'Nevada DOT (NVroads)',
+        'https://d2wse1.its.nv.gov:443/renoxcd01/468fec45-7a0a-46be-b3d2-380ce76d2e3f_hspflirxcd01_public.stream/playlist.m3u8',
+        snapshot_url='https://www.nvroads.com/map/Cctv/623',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Nevada DOT)',
+        tags='nevada nv reno tahoe usa hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-nv-7296',
+        'Winnemucca — I-80 Milepost 180 (Live HLS)',
+        'Winnemucca',
+        'United States',
+        'North America',
+        'Nevada DOT (NVroads)',
+        'https://d3wse1.its.nv.gov:443/elkoxcd01/f6a67248-bbac-499f-9a95-460795774476_hspflirxcd04_public.stream/playlist.m3u8',
+        snapshot_url='https://www.nvroads.com/map/Cctv/7296',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Nevada DOT)',
+        tags='nevada nv winnemucca elko i80 usa hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-nv-7299',
+        'Winnemucca — US-95 Paradise Valley (Live HLS)',
+        'Winnemucca',
+        'United States',
+        'North America',
+        'Nevada DOT (NVroads)',
+        'https://d3wse1.its.nv.gov:443/elkoxcd01/62484dc6-523f-433f-bf53-7506f4d36880_hspflirxcd04_public.stream/playlist.m3u8',
+        snapshot_url='https://www.nvroads.com/map/Cctv/7299',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Nevada DOT)',
+        tags='nevada nv winnemucca us95 usa hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-nv-7300',
+        'Winnemucca — US-95 Milepost 1 (Live HLS)',
+        'Winnemucca',
+        'United States',
+        'North America',
+        'Nevada DOT (NVroads)',
+        'https://d3wse1.its.nv.gov:443/elkoxcd01/bb8695c0-67d4-43c1-9eaa-31e5e060c4a2_hspflirxcd04_public.stream/playlist.m3u8',
+        snapshot_url='https://www.nvroads.com/map/Cctv/7300',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Nevada DOT)',
+        tags='nevada nv winnemucca us95 usa hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-la-1',
+        'Shreveport — I-20 at I-220 Off Ramp (Live HLS)',
+        'Shreveport',
+        'United States',
+        'North America',
+        'Louisiana DOTD (511LA)',
+        'https://ITSStreamingBR2.dotd.la.gov/public/shr-cam-030.streams/playlist.m3u8',
+        snapshot_url='https://www.511la.org/map/Cctv/1',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Louisiana DOTD 511LA)',
+        tags='louisiana la shreveport i20 usa hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-la-2',
+        'Shreveport — I-20 at Monkhouse Drive (Live HLS)',
+        'Shreveport',
+        'United States',
+        'North America',
+        'Louisiana DOTD (511LA)',
+        'https://ITSStreamingBR2.dotd.la.gov/public/shr-cam-002.streams/playlist.m3u8',
+        snapshot_url='https://www.511la.org/map/Cctv/2',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Louisiana DOTD 511LA)',
+        tags='louisiana la shreveport i20 usa hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-ia-59675338',
+        'Sioux City — Gordon Dr at Court St (Live HLS)',
+        'Sioux City',
+        'United States',
+        'North America',
+        'Iowa DOT 511',
+        'https://video.iowadot.gov/hls/siouxcity/sctv42lb/playlist.m3u8',
+        snapshot_url='https://atmsqf.iowadot.gov/SNAPSHOTS/PUBLIC/Metro/sctv42hd.jpeg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Iowa DOT 511)',
+        tags='iowa ia sioux city usa midwest hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-ia-59675321',
+        'Council Bluffs — I-29 at I-480 Flyover (Live HLS)',
+        'Council Bluffs',
+        'United States',
+        'North America',
+        'Iowa DOT 511',
+        'https://video.iowadot.gov/hls/councilbluffs/cbtv71lb/playlist.m3u8',
+        snapshot_url='https://atmsqf.iowadot.gov/SNAPSHOTS/PUBLIC/Metro/cbtv71hd.jpeg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Iowa DOT 511)',
+        tags='iowa ia council bluffs omaha i29 usa midwest hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-ia-59675346',
+        'Des Moines — I-35 Corporate Woods (Live HLS)',
+        'Des Moines',
+        'United States',
+        'North America',
+        'Iowa DOT 511',
+        'https://video.iowadot.gov/hls/ankeny/dmtv037lb/playlist.m3u8',
+        snapshot_url='https://atmsqf.iowadot.gov/SNAPSHOTS/PUBLIC/Metro/dmtv037hd.jpeg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Iowa DOT 511)',
+        tags='iowa ia des moines i35 usa midwest hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-ia-59675272',
+        'Cedar Rapids — I-380 Tower Terrace (Live HLS)',
+        'Cedar Rapids',
+        'United States',
+        'North America',
+        'Iowa DOT 511',
+        'https://video.iowadot.gov/hls/cedarrapids/crtv20lb/playlist.m3u8',
+        snapshot_url='https://atmsqf.iowadot.gov/SNAPSHOTS/PUBLIC/Metro/crtv20hd.jpeg',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (Iowa DOT 511)',
+        tags='iowa ia cedar rapids i380 usa midwest hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-de-kcam001',
+        'Dover — DE-1 at Milford Neck Rd (Live HLS)',
+        'Dover',
+        'United States',
+        'North America',
+        'DelDOT (Delaware DOT)',
+        'https://video.deldot.gov:443/live/KCAM001.stream/playlist.m3u8',
+        snapshot_url='https://video.deldot.gov:443/live/KCAM001.stream/playlist.m3u8',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (DelDOT)',
+        tags='delaware de dover kent de1 usa hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-de-kcam002',
+        'Dover — West Dover Connector (Live HLS)',
+        'Dover',
+        'United States',
+        'North America',
+        'DelDOT (Delaware DOT)',
+        'https://video.deldot.gov:443/live/KCAM002.stream/playlist.m3u8',
+        snapshot_url='https://video.deldot.gov:443/live/KCAM002.stream/playlist.m3u8',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (DelDOT)',
+        tags='delaware de dover kent usa hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-de-ncam001',
+        'Wilmington — I-95 at DE-141 On Ramp (Live HLS)',
+        'Wilmington',
+        'United States',
+        'North America',
+        'DelDOT (Delaware DOT)',
+        'https://video.deldot.gov:443/live/NCAM001.stream/playlist.m3u8',
+        snapshot_url='https://video.deldot.gov:443/live/NCAM001.stream/playlist.m3u8',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (DelDOT)',
+        tags='delaware de wilmington new castle i95 usa hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-de-ncam002',
+        'Wilmington — DE-1 at Fashion Blvd (Live HLS)',
+        'Wilmington',
+        'United States',
+        'North America',
+        'DelDOT (Delaware DOT)',
+        'https://video.deldot.gov:443/live/NCAM002.stream/playlist.m3u8',
+        snapshot_url='https://video.deldot.gov:443/live/NCAM002.stream/playlist.m3u8',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (DelDOT)',
+        tags='delaware de wilmington new castle christiana de1 usa hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-de-scam001',
+        'Fenwick Island — DE-1 at DE-54 Coast (Live HLS)',
+        'Fenwick Island',
+        'United States',
+        'North America',
+        'DelDOT (Delaware DOT)',
+        'https://video.deldot.gov:443/live/SCAM001.stream/playlist.m3u8',
+        snapshot_url='https://video.deldot.gov:443/live/SCAM001.stream/playlist.m3u8',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (DelDOT)',
+        tags='delaware de sussex fenwick beach coast de1 usa hls live video traffic',
+    ),
+    _entry(
+        'pub-live-na-de-scam002',
+        'Bethany Beach — DE-1 at DE-26 Coast (Live HLS)',
+        'Bethany Beach',
+        'United States',
+        'North America',
+        'DelDOT (Delaware DOT)',
+        'https://video.deldot.gov:443/live/SCAM002.stream/playlist.m3u8',
+        snapshot_url='https://video.deldot.gov:443/live/SCAM002.stream/playlist.m3u8',
+        stream_type='hls',
+        category='traffic',
+        attribution='Official public live HLS traffic stream (DelDOT)',
+        tags='delaware de sussex bethany beach coast de1 usa hls live video traffic',
+    ),
+]
+
+
+def _public_record(cam: dict[str, Any]) -> dict[str, Any]:
+    """Return a clean public-facing camera dictionary without internal keys."""
+    return {
+        "id": cam["id"],
+        "name": cam["name"],
+        "city": cam["city"],
+        "country": cam["country"],
+        "region": cam["region"],
+        "category": cam.get("category", "scenic"),
+        "provider": cam["provider"],
+        "stream_url": cam["stream_url"],
+        "snapshot_url": cam["snapshot_url"],
+        "stream_type": cam["stream_type"],
+        "attribution": cam["attribution"],
+        "is_public": True,
+    }
+
+
+def _search_haystack(cam: dict[str, Any]) -> str:
+    city_norm = _normalize_text(cam.get("city", ""))
+    extra_syn = _SEARCH_SYNONYMS.get(city_norm, "")
+    parts = [
+        cam.get("name", ""),
+        cam.get("city", ""),
+        cam.get("country", ""),
+        cam.get("region", ""),
+        cam.get("category", ""),
+        cam.get("provider", ""),
+        cam.get("stream_type", ""),
+        cam.get("_tags", ""),
+        extra_syn,
+    ]
+    return _normalize_text(" ".join(p for p in parts if p))
+
+
+# ---------------------------------------------------------------------------
+# HTTP Helpers & Thread-Safe TTL Cache
+# ---------------------------------------------------------------------------
+
+def _http_get_bytes(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float = _API_TIMEOUT_SECONDS,
+    max_bytes: int = 4_500_000,
+) -> bytes:
+    req_headers = {
+        "User-Agent": _USER_AGENT,
+        "Accept": "*/*",
+    }
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, headers=req_headers)
+    with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CONTEXT) as resp:
+        raw = resp.read(max_bytes)
+        if resp.headers.get("Content-Encoding", "").lower() == "gzip" or raw[:2] == b"\x1f\x8b":
+            raw = gzip.decompress(raw)
+        return raw
+
+
+def _http_get_json(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float = _API_TIMEOUT_SECONDS,
+    max_bytes: int = 4_500_000,
+) -> Any:
+    hdrs = {"Accept": "application/json"}
+    if headers:
+        hdrs.update(headers)
+    raw = _http_get_bytes(url, headers=hdrs, timeout=timeout, max_bytes=max_bytes)
+    return json.loads(raw.decode("utf-8", errors="replace"))
+
+
+def _cached_fetch(
+    cache_key: str,
+    fetcher: Any,
+    *,
+    ttl: float = _CACHE_TTL_SECONDS,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Return (cameras, source_succeeded) using thread-safe in-memory TTL cache."""
+    now = time.monotonic()
+    with _cache_lock:
+        entry = _api_cache.get(cache_key)
+        if entry is not None:
+            expires_at, cached_items = entry
+            if now < expires_at:
+                return cached_items, bool(cached_items)
+
+    try:
+        items = fetcher()
+        if not isinstance(items, list):
+            items = []
+        with _cache_lock:
+            _api_cache[cache_key] = (
+                now + (ttl if items else _ERROR_CACHE_TTL_SECONDS),
+                items,
+            )
+        return items, bool(items)
+    except Exception:
+        with _cache_lock:
+            _api_cache[cache_key] = (now + _ERROR_CACHE_TTL_SECONDS, [])
+        return [], False
+
+
+def clear_cache() -> None:
+    """Clear in-memory open-data API caches (useful for tests or forced refresh)."""
+    with _cache_lock:
+        _api_cache.clear()
+
+
+# ---------------------------------------------------------------------------
+# Live Free Keyless Open-Data Government API Fetchers
+# ---------------------------------------------------------------------------
+
+# --- EUROPE ---
+
+def _fetch_digitraffic_fi() -> list[dict[str, Any]]:
+    """Fintraffic / Digitraffic Finland open weathercam & traffic API (~811 stations)."""
+    data = _http_get_json(
+        "https://tie.digitraffic.fi/api/weathercam/v1/stations",
+        headers={
+            "Accept-Encoding": "gzip",
+            "Digitraffic-User": _USER_AGENT,
+        },
+        timeout=_API_TIMEOUT_SECONDS,
+    )
+    features = data.get("features", []) if isinstance(data, dict) else []
+    results: list[dict[str, Any]] = []
+    for feat in features:
+        props = feat.get("properties") or {}
+        if props.get("collectionStatus") != "GATHERING":
+            continue
+        presets = [p for p in (props.get("presets") or []) if p.get("inCollection")]
+        if not presets:
+            continue
+        preset_id = str(presets[0].get("id") or "").strip()
+        if not preset_id:
+            continue
+        raw_name = str(props.get("name") or preset_id)
+        tokens = [t for t in raw_name.split("_") if t]
+        if len(tokens) >= 2 and re.match(r"^(vt|kt|st|mt|eh)\d+$", tokens[0], re.I):
+            road = tokens[0].upper()
+            city = tokens[1]
+            detail = " ".join(tokens[2:]) if len(tokens) > 2 else road
+            display_name = f"{city} — {detail}"
+        else:
+            city = tokens[0] if tokens else "Finland"
+            display_name = raw_name.replace("_", " ")
+        img_url = f"https://weathercam.digitraffic.fi/{preset_id}.jpg"
+        results.append(
+            _entry(
+                f"pub-fi-{preset_id.lower()}",
+                display_name,
+                city,
+                "Finland",
+                "Europe",
+                "Fintraffic Digitraffic",
+                img_url,
+                category="traffic",
+                attribution="Public open-data road weathercam (Fintraffic CC BY 4.0)",
+                tags=f"finland suomi traffic highway {raw_name.replace('_', ' ')}",
+                curated=False,
+            )
+        )
+    return results
+
+
+def _fetch_tfl_london() -> list[dict[str, Any]]:
+    """Transport for London (TfL) JamCams open API (~805 live MP4 video + JPEG London cams)."""
+    data = _http_get_json(
+        "https://api.tfl.gov.uk/Place/Type/JamCam",
+        timeout=_API_TIMEOUT_SECONDS,
+        max_bytes=4_000_000,
+    )
+    if not isinstance(data, list):
+        return []
+    video_results: list[dict[str, Any]] = []
+    snap_results: list[dict[str, Any]] = []
+    for place in data:
+        props = {
+            p.get("key"): p.get("value")
+            for p in (place.get("additionalProperties") or [])
+            if isinstance(p, dict)
+        }
+        if props.get("available") != "true":
+            continue
+        video_url = str(props.get("videoUrl") or "").strip()
+        img_url = str(props.get("imageUrl") or "").strip()
+        has_video = video_url.startswith("https://")
+        has_img = img_url.startswith("https://")
+        if not has_video and not has_img:
+            continue
+        cam_id = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(place.get("id") or "")).strip("-").lower()
+        common_name = str(place.get("commonName") or "London Traffic Cam").strip()
+        entry = _entry(
+            f"pub-tfl-{cam_id}",
+            f"London — {common_name}",
+            "London",
+            "United Kingdom",
+            "Europe",
+            "Transport for London (TfL)",
+            video_url if has_video else img_url,
+            snapshot_url=img_url if has_img else video_url,
+            stream_type="video" if has_video else "snapshot",
+            category="traffic",
+            attribution=(
+                "Public live traffic video JamCam (TfL Open Data)"
+                if has_video
+                else "Public open-data JamCam (TfL Open Data)"
+            ),
+            tags=(
+                f"uk england london jamcam live video mp4 traffic {common_name}"
+                if has_video
+                else f"uk england london jamcam traffic {common_name}"
+            ),
+            curated=False,
+        )
+        if has_video:
+            video_results.append(entry)
+        else:
+            snap_results.append(entry)
+    return video_results + snap_results
+
+
+def _fetch_iceland_vegagerdin() -> list[dict[str, Any]]:
+    """Icelandic Road and Coastal Administration (Vegagerðin) open camera API (~499 cams)."""
+    data = _http_get_json(
+        "https://gagnaveita.vegagerdin.is/api/vefmyndavelar2014_1",
+        timeout=_API_TIMEOUT_SECONDS,
+    )
+    if not isinstance(data, list):
+        return []
+    results: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    for row in data:
+        if not isinstance(row, dict):
+            continue
+        img_url = str(row.get("Slod") or "").strip()
+        if not img_url.startswith("https://") or img_url in seen_urls:
+            continue
+        seen_urls.add(img_url)
+        place = str(row.get("Myndavel") or "Iceland").strip()
+        desc = str(row.get("Skyring") or "").strip()
+        road = str(row.get("Vegheiti") or "").strip()
+        cam_slug = re.sub(r"[^a-z0-9]+", "-", _normalize_text(f"{place}-{row.get('Maelist_nr', '')}")).strip("-")
+        title = f"{place} — {desc}" if desc and desc.lower() != place.lower() else place
+        results.append(
+            _entry(
+                f"pub-is-{cam_slug}",
+                title,
+                place,
+                "Iceland",
+                "Europe",
+                "Vegagerðin (Iceland Road Admin)",
+                img_url,
+                category="traffic",
+                attribution="Public open-data road weathercam (Vegagerðin)",
+                tags=f"iceland island nordic traffic {road} {desc}",
+                curated=False,
+            )
+        )
+    return results
+
+
+def _fetch_euskadi_es() -> list[dict[str, Any]]:
+    """Spain Basque Country Open Data Euskadi traffic cameras API (~489 total, 200 fetched)."""
+    data = _http_get_json(
+        "https://api.euskadi.eus/traffic/v1.0/cameras?page=1&_elements=200",
+        timeout=_API_TIMEOUT_SECONDS,
+    )
+    cams = data.get("cameras", []) if isinstance(data, dict) else []
+    results: list[dict[str, Any]] = []
+    for item in cams:
+        if not isinstance(item, dict):
+            continue
+        img_url = str(item.get("urlImage") or "").strip()
+        if img_url.startswith("http://www.bizkaimove.com/"):
+            img_url = "https://" + img_url[len("http://"):]
+        if not img_url.startswith("https://"):
+            continue
+        cid = str(item.get("cameraId") or len(results)).strip()
+        name = str(item.get("cameraName") or "Basque Traffic Cam").strip()
+        road = str(item.get("road") or "").strip()
+        area = str(item.get("address") or "Bilbao").strip()
+        title = f"{area} — {road} {name}".strip() if road else f"{area} — {name}"
+        results.append(
+            _entry(
+                f"pub-es-euskadi-{cid}",
+                title,
+                area,
+                "Spain",
+                "Europe",
+                "Open Data Euskadi",
+                img_url,
+                category="traffic",
+                attribution="Official public traffic camera (Open Data Euskadi)",
+                tags=f"spain espana basque country bilbao san sebastian traffic {road} {name}",
+                curated=False,
+            )
+        )
+    return results
+
+
+def _fetch_eismoinfo_lt() -> list[dict[str, Any]]:
+    """Lithuania Via Lietuva (Eismoinfo) highway cameras API (~314 cams)."""
+    data = _http_get_json(
+        "https://eismoinfo.lt/eismoinfo-backend/camera-info-table",
+        timeout=_API_TIMEOUT_SECONDS,
+    )
+    if not isinstance(data, list):
+        return []
+    results: list[dict[str, Any]] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("id") or "").strip()
+        img_url = str(item.get("image") or "").strip()
+        if not cid:
+            continue
+        if not img_url.startswith("https://"):
+            img_url = f"https://eismoinfo.lt/eismoinfo-backend/image-provider/camera/last?id={cid}"
+        name = str(item.get("name") or f"Highway Cam #{cid}").strip()
+        road = str(item.get("roadNr") or item.get("roadName") or "").strip()
+        city = name.split(",")[0].split("(")[0].strip() or "Lithuania"
+        title = f"{city} — {road} {name}".strip() if road and road not in name else name
+        results.append(
+            _entry(
+                f"pub-lt-eismo-{cid}",
+                title,
+                city,
+                "Lithuania",
+                "Europe",
+                "Via Lietuva (Eismoinfo)",
+                img_url,
+                category="traffic",
+                attribution="Official public traffic camera (Via Lietuva Eismoinfo)",
+                tags=f"lithuania lietuva baltic highway traffic {road} {item.get('roadName', '')}",
+                curated=False,
+            )
+        )
+    return results
+
+
+def _fetch_cita_lu() -> list[dict[str, Any]]:
+    """Luxembourg CITA motorway cameras KML API (~96 cams)."""
+    raw = _http_get_bytes("https://www.cita.lu/kml/cameras.kml", timeout=_API_TIMEOUT_SECONDS)
+    txt = raw.decode("utf-8", errors="replace")
+    results: list[dict[str, Any]] = []
+    for m in re.finditer(r'<Placemark[^>]*id="camera_(\d+)"[^>]*>(.*?)</Placemark>', txt, re.S):
+        cid, block = m.group(1), m.group(2)
+        nm = re.search(r"<name>([^<]+)</name>", block)
+        label = nm.group(1).strip() if nm else f"Motorway Camera {cid}"
+        img_url = f"https://www.cita.lu/info_trafic/cameras/images/cccam_{cid}.jpg"
+        results.append(
+            _entry(
+                f"pub-lu-cita-{cid}",
+                f"Luxembourg — {label}",
+                "Luxembourg",
+                "Luxembourg",
+                "Europe",
+                "CITA Luxembourg",
+                img_url,
+                category="traffic",
+                attribution="Official public traffic camera (CITA Luxembourg)",
+                tags=f"luxembourg luxemburg motorway highway traffic {label}",
+                curated=False,
+            )
+        )
+    return results
+
+
+def _fetch_opendatahub_a22_it() -> list[dict[str, Any]]:
+    """Italy South Tyrol Open Data Hub — Autostrada del Brennero (A22) cameras."""
+    data = _http_get_json(
+        "https://tourism.api.opendatahub.com/v1/WebcamInfo?source=a22&pagesize=50",
+        timeout=_API_TIMEOUT_SECONDS,
+    )
+    items = data.get("Items", []) if isinstance(data, dict) else []
+    results: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict) or not item.get("Active", True):
+            continue
+        img_url = str(item.get("Webcamurl") or "").strip()
+        if not img_url.startswith("https://"):
+            continue
+        cid = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(item.get("Id") or len(results))).strip("-").lower()
+        name = str(item.get("Shortname") or "A22 Brenner Motorway").strip()
+        results.append(
+            _entry(
+                f"pub-it-a22-{cid}",
+                f"A22 Brenner — {name}",
+                "Bolzano",
+                "Italy",
+                "Europe",
+                "Autostrada del Brennero (A22)",
+                img_url,
+                category="traffic",
+                attribution="Official public traffic camera (Autostrada del Brennero A22)",
+                tags=f"italy italia brenner brennero south tyrol motorway traffic {name}",
+                curated=False,
+            )
+        )
+    return results
+
+
+# --- NORTH AMERICA ---
+
+def _fetch_caltrans_district(dist: str, url: str) -> list[dict[str, Any]]:
+    data = _http_get_json(url, timeout=3.5, max_bytes=5_500_000)
+    rows = data.get("data", []) if isinstance(data, dict) else []
+    default_city = {
+        "D1": "Eureka",
+        "D3": "Sacramento",
+        "D4": "San Francisco",
+        "D5": "San Luis Obispo",
+        "D6": "Fresno",
+        "D7": "Los Angeles",
+        "D8": "San Bernardino",
+        "D10": "Stockton",
+        "D11": "San Diego",
+        "D12": "Santa Ana",
+    }.get(dist, "California")
+    hls_out: list[dict[str, Any]] = []
+    snap_out: list[dict[str, Any]] = []
+    for row in rows:
+        cctv = row.get("cctv") or {}
+        if cctv.get("inService") != "true":
+            continue
+        loc = cctv.get("location") or {}
+        img_data = cctv.get("imageData") or {}
+        hls_url = str(img_data.get("streamingVideoURL") or "").strip()
+        jpg_url = str((img_data.get("static") or {}).get("currentImageURL") or "").strip()
+        use_hls = hls_url.startswith("https://") and ".m3u8" in hls_url.lower()
+        has_jpg = jpg_url.startswith("https://")
+        if not use_hls and not has_jpg:
+            continue
+        city = str(loc.get("nearbyPlace") or default_city).strip()
+        loc_name = str(loc.get("locationName") or "Highway Cam").strip()
+        idx = str(cctv.get("index") or (len(hls_out) + len(snap_out)))
+        entry = _entry(
+            f"pub-ca-{dist.lower()}-{idx}",
+            f"{city} — {loc_name}",
+            city,
+            "United States",
+            "North America",
+            f"Caltrans ({dist})",
+            hls_url if use_hls else jpg_url,
+            snapshot_url=jpg_url if has_jpg else hls_url,
+            stream_type="hls" if use_hls else "snapshot",
+            category="traffic",
+            attribution=(
+                f"Public live HLS traffic stream (Caltrans {dist} Open Data)"
+                if use_hls
+                else f"Public open-data traffic camera (Caltrans {dist})"
+            ),
+            tags=(
+                f"california usa hls live video traffic highway {dist} {loc.get('county', '')} {loc.get('route', '')}"
+                if use_hls
+                else f"california usa traffic highway {dist} {loc.get('county', '')} {loc.get('route', '')}"
+            ),
+            curated=False,
+        )
+        if use_hls:
+            if len(hls_out) < 220:
+                hls_out.append(entry)
+        elif len(snap_out) < 40:
+            snap_out.append(entry)
+    return hls_out + snap_out
+
+
+def _fetch_caltrans_ca() -> list[dict[str, Any]]:
+    """California DOT (Caltrans) CWWP2 open JSON feeds across all 10 live HLS districts in parallel."""
+    endpoints = [
+        ("D1", "https://cwwp2.dot.ca.gov/data/d1/cctv/cctvStatusD01.json"),
+        ("D3", "https://cwwp2.dot.ca.gov/data/d3/cctv/cctvStatusD03.json"),
+        ("D4", "https://cwwp2.dot.ca.gov/data/d4/cctv/cctvStatusD04.json"),
+        ("D5", "https://cwwp2.dot.ca.gov/data/d5/cctv/cctvStatusD05.json"),
+        ("D6", "https://cwwp2.dot.ca.gov/data/d6/cctv/cctvStatusD06.json"),
+        ("D7", "https://cwwp2.dot.ca.gov/data/d7/cctv/cctvStatusD07.json"),
+        ("D8", "https://cwwp2.dot.ca.gov/data/d8/cctv/cctvStatusD08.json"),
+        ("D10", "https://cwwp2.dot.ca.gov/data/d10/cctv/cctvStatusD10.json"),
+        ("D11", "https://cwwp2.dot.ca.gov/data/d11/cctv/cctvStatusD11.json"),
+        ("D12", "https://cwwp2.dot.ca.gov/data/d12/cctv/cctvStatusD12.json"),
+    ]
+    hls_results: list[dict[str, Any]] = []
+    snap_results: list[dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+        futs = [pool.submit(_fetch_caltrans_district, dist, url) for dist, url in endpoints]
+        for fut in concurrent.futures.as_completed(futs):
+            try:
+                for cam in fut.result():
+                    if _is_live_video(cam):
+                        hls_results.append(cam)
+                    else:
+                        snap_results.append(cam)
+            except Exception:
+                continue
+    return hls_results + snap_results
+
+
+def _fetch_austin_tx() -> list[dict[str, Any]]:
+    """City of Austin, Texas Open Data traffic cameras API (~1,010 cams)."""
+    data = _http_get_json(
+        "https://data.austintexas.gov/resource/b4k4-adkb.json?$limit=600&camera_status=TURNED_ON",
+        timeout=_API_TIMEOUT_SECONDS,
+    )
+    if not isinstance(data, list):
+        return []
+    results: list[dict[str, Any]] = []
+    for row in data:
+        if not isinstance(row, dict):
+            continue
+        cid = str(row.get("camera_id") or "").strip()
+        img_url = str(row.get("screenshot_address") or "").strip()
+        if not cid or not img_url.startswith("https://"):
+            continue
+        loc_name = re.sub(r"\s+", " ", str(row.get("location_name") or f"Austin Cam #{cid}")).strip().title()
+        results.append(
+            _entry(
+                f"pub-us-atx-{cid}",
+                f"Austin — {loc_name}",
+                "Austin",
+                "United States",
+                "North America",
+                "City of Austin Transportation",
+                img_url,
+                category="traffic",
+                attribution="Official public traffic camera (City of Austin Open Data)",
+                tags=f"texas tx austin usa traffic roadway {loc_name}",
+                curated=False,
+            )
+        )
+    return results
+
+
+def _fetch_seattle_sdot() -> list[dict[str, Any]]:
+    """Seattle DOT (SDOT) Travelers traffic cameras API (~314 locations)."""
+    data = _http_get_json(
+        "https://web.seattle.gov/Travelers/api/Map/Data?zoomId=13&type=2",
+        timeout=_API_TIMEOUT_SECONDS,
+    )
+    features = data.get("Features", []) if isinstance(data, dict) else []
+    results: list[dict[str, Any]] = []
+    for feat in features:
+        for cam in (feat.get("Cameras") or []):
+            if not isinstance(cam, dict):
+                continue
+            if str(cam.get("Type") or "").lower() != "sdot":
+                continue
+            img_name = str(cam.get("ImageUrl") or "").strip()
+            cid = str(cam.get("Id") or "").strip()
+            if not img_name or not cid:
+                continue
+            img_url = (
+                img_name
+                if img_name.startswith("https://")
+                else f"https://www.seattle.gov/trafficcams/images/{img_name.lstrip('/')}"
+            )
+            desc = str(cam.get("Description") or f"Seattle Cam {cid}").strip()
+            results.append(
+                _entry(
+                    f"pub-us-sdot-{cid.lower()}",
+                    f"Seattle — {desc}",
+                    "Seattle",
+                    "United States",
+                    "North America",
+                    "Seattle DOT (SDOT)",
+                    img_url,
+                    category="traffic",
+                    attribution="Official public traffic camera (Seattle DOT)",
+                    tags=f"washington wa seattle usa traffic {desc}",
+                    curated=False,
+                )
+            )
+    return results
+
+
+def _fetch_wsdot_wa() -> list[dict[str, Any]]:
+    """Washington State DOT (WSDOT) statewide highway cameras JSON (~1,710 cams)."""
+    data = _http_get_json(
+        "https://data.wsdot.wa.gov/travelcenter/Cameras.json",
+        timeout=_API_TIMEOUT_SECONDS,
+    )
+    features = data.get("features", []) if isinstance(data, dict) else []
+    results: list[dict[str, Any]] = []
+    for feat in features[:400]:
+        attrs = feat.get("attributes") or {}
+        img_url = str(attrs.get("ImageURL") or "").strip()
+        cid = str(attrs.get("CameraID") or "").strip()
+        if not cid or not img_url.startswith("https://"):
+            continue
+        title = str(attrs.get("CameraTitle") or f"WSDOT Cam {cid}").strip()
+        city = "Seattle" if any(k in title.lower() for k in ("seattle", "i-5", "i-90", "sr 520", "bellevue", "tacoma")) else "Washington"
+        results.append(
+            _entry(
+                f"pub-us-wsdot-{cid}",
+                f"{city} — {title}",
+                city,
+                "United States",
+                "North America",
+                "WSDOT (Washington State DOT)",
+                img_url,
+                category="traffic",
+                attribution="Official public traffic camera (WSDOT)",
+                tags=f"washington wa seattle pacific northwest highway traffic {title}",
+                curated=False,
+            )
+        )
+    return results
+
+
+def _fetch_iowa_dot() -> list[dict[str, Any]]:
+    """Iowa DOT 511 ArcGIS live HLS + JPEG traffic cameras (~1,242 cams, 400 fetched)."""
+    url = (
+        "https://services.arcgis.com/8lRhdTsQyJpO52F1/arcgis/rest/services/"
+        "Traffic_Cameras_View/FeatureServer/0/query"
+        "?where=1%3D1&outFields=device_id,Desc_,REGION,Route,ImageURL,VideoURL"
+        "&resultRecordCount=400&f=json"
+    )
+    data = _http_get_json(url, timeout=_API_TIMEOUT_SECONDS)
+    feats = data.get("features", []) if isinstance(data, dict) else []
+    hls_results: list[dict[str, Any]] = []
+    snap_results: list[dict[str, Any]] = []
+    for feat in feats:
+        a = feat.get("attributes") or {}
+        cid = str(a.get("device_id") or "").strip()
+        img_url = str(a.get("ImageURL") or "").strip()
+        vid_url = str(a.get("VideoURL") or "").strip()
+        use_hls = vid_url.startswith("https://") and ".m3u8" in vid_url.lower()
+        has_img = img_url.startswith("https://")
+        if not cid or (not use_hls and not has_img):
+            continue
+        city = str(a.get("REGION") or "Iowa").strip()
+        desc = str(a.get("Desc_") or a.get("Route") or f"Iowa Cam {cid}").strip()
+        entry = _entry(
+            f"pub-us-ia-{cid.lower()}",
+            f"{city} — {desc}",
+            city,
+            "United States",
+            "North America",
+            "Iowa DOT 511",
+            vid_url if use_hls else img_url,
+            snapshot_url=img_url if has_img else vid_url,
+            stream_type="hls" if use_hls else "snapshot",
+            category="traffic",
+            attribution=(
+                "Official public live HLS traffic camera (Iowa DOT 511)"
+                if use_hls
+                else "Official public traffic camera (Iowa DOT 511)"
+            ),
+            tags=(
+                f"iowa ia usa midwest highway hls live video traffic {a.get('Route', '')} {desc}"
+                if use_hls
+                else f"iowa ia usa midwest highway traffic {a.get('Route', '')} {desc}"
+            ),
+            curated=False,
+        )
+        if use_hls:
+            hls_results.append(entry)
+        else:
+            snap_results.append(entry)
+    return hls_results + snap_results
+
+
+def _fetch_deldot_de() -> list[dict[str, Any]]:
+    """Delaware DOT (DelDOT) live HLS traffic video cameras (~377 cams)."""
+    data = _http_get_json(
+        "https://tmc.deldot.gov/json/videocamera.json",
+        timeout=_API_TIMEOUT_SECONDS,
+    )
+    cams = data.get("videoCameras", []) if isinstance(data, dict) else []
+    results: list[dict[str, Any]] = []
+    for cam in cams:
+        if not isinstance(cam, dict) or not cam.get("enabled", True):
+            continue
+        urls = cam.get("urls") or {}
+        hls_url = str(urls.get("m3u8s") or "").strip()
+        if not hls_url.startswith("https://"):
+            continue
+        cid = str(cam.get("id") or len(results)).strip()
+        title = str(cam.get("title") or f"DelDOT Cam {cid}").strip()
+        county = str(cam.get("county") or "Wilmington").strip()
+        city = "Wilmington" if county.lower() in ("new castle", "ncc", "") else county
+        results.append(
+            _entry(
+                f"pub-us-de-{cid.lower()}",
+                f"{city} — {title}",
+                city,
+                "United States",
+                "North America",
+                "DelDOT (Delaware DOT)",
+                hls_url,
+                snapshot_url=hls_url,
+                stream_type="hls",
+                category="traffic",
+                attribution="Official public live HLS traffic camera (DelDOT)",
+                tags=f"delaware de wilmington i95 usa hls live video traffic {county} {title}",
+                curated=False,
+            )
+        )
+    return results
+
+
+def _infer_ibi_city(prefix: str, row: dict[str, Any], vid_url: str, default_city: str) -> str:
+    raw = str(row.get("city") or row.get("area") or row.get("county") or "").strip()
+    if raw and raw.lower() not in ("n/a", "none", "unknown"):
+        return raw
+    probe = f"{vid_url} {row.get('roadway', '')} {row.get('location', '')}".lower()
+    if prefix == "pub-us-nvroads":
+        if "reno" in probe or "mccarran" in probe:
+            return "Reno"
+        if "winnemucca" in probe:
+            return "Winnemucca"
+        if "elko" in probe:
+            return "Elko"
+        return "Las Vegas"
+    if prefix == "pub-us-511la":
+        if "nor-cam" in probe or "new orleans" in probe:
+            return "New Orleans"
+        if "shr-cam" in probe or "shreveport" in probe:
+            return "Shreveport"
+        if "br-cam" in probe or "baton rouge" in probe:
+            return "Baton Rouge"
+        if "laf-cam" in probe or "lafayette" in probe:
+            return "Lafayette"
+        if "lc-cam" in probe or "lake charles" in probe:
+            return "Lake Charles"
+        return "Louisiana"
+    return default_city
+
+
+def _fetch_ibi_511(
+    *,
+    prefix: str,
+    base_url: str,
+    provider: str,
+    country: str,
+    default_city: str,
+    state_tags: str,
+    length: int = 250,
+    allow_hls: bool = False,
+) -> list[dict[str, Any]]:
+    """Shared fetcher for official IBI 511 government portals (FL511, 511GA, NVroads, 511LA, Ontario 511)."""
+    query_obj = {
+        "columns": [{"data": None, "name": ""}],
+        "order": [],
+        "start": 0,
+        "length": length,
+        "search": {"value": ""},
+    }
+    qs = urllib.parse.urlencode({"query": json.dumps(query_obj), "lang": "en"})
+    url = f"{base_url}/List/GetData/Cameras?{qs}"
+    data = _http_get_json(
+        url,
+        headers={"X-Requested-With": "XMLHttpRequest"},
+        timeout=_API_TIMEOUT_SECONDS,
+    )
+    rows = data.get("data", []) if isinstance(data, dict) else []
+    hls_results: list[dict[str, Any]] = []
+    snap_results: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        images = [im for im in (row.get("images") or []) if isinstance(im, dict) and not im.get("disabled") and not im.get("blocked")]
+        if not images:
+            continue
+        # Prefer an image entry that exposes an open (non-auth) HLS .m3u8 stream when allow_hls=True
+        img_obj = images[0]
+        if allow_hls:
+            for cand in images:
+                cand_vid = str(cand.get("videoUrl") or "").strip()
+                if not cand.get("isVideoAuthRequired") and cand_vid.startswith("https://") and ".m3u8" in cand_vid.lower():
+                    img_obj = cand
+                    break
+        img_path = str(img_obj.get("imageUrl") or "").strip()
+        vid_url = str(img_obj.get("videoUrl") or "").strip()
+        use_hls = (
+            allow_hls
+            and not img_obj.get("isVideoAuthRequired")
+            and vid_url.startswith("https://")
+            and ".m3u8" in vid_url.lower()
+        )
+        if not img_path and not use_hls:
+            continue
+        img_url = (
+            img_path
+            if img_path.startswith("https://")
+            else (f"{base_url}/{img_path.lstrip('/')}" if img_path else vid_url)
+        )
+        cid = str(row.get("id") or (len(hls_results) + len(snap_results))).strip()
+        city = _infer_ibi_city(prefix, row, vid_url, default_city)
+        roadway = str(row.get("roadway") or "").strip()
+        location = str(row.get("location") or "").strip()
+        if location.lower() in ("n/a", "none"):
+            location = ""
+        desc = location or roadway or f"Traffic Cam {cid}"
+        title = f"{city} — {roadway} {desc}" if roadway and roadway.lower() not in desc.lower() else f"{city} — {desc}"
+        entry = _entry(
+            f"{prefix}-{cid}",
+            title,
+            city,
+            country,
+            "North America",
+            provider,
+            vid_url if use_hls else img_url,
+            snapshot_url=img_url,
+            stream_type="hls" if use_hls else "snapshot",
+            category="traffic",
+            attribution=(
+                f"Official public live HLS traffic camera ({provider})"
+                if use_hls
+                else f"Official public traffic camera ({provider})"
+            ),
+            tags=(
+                f"{state_tags} hls live video traffic highway {roadway} {row.get('county', '')} {row.get('area', '')}"
+                if use_hls
+                else f"{state_tags} traffic highway {roadway} {row.get('county', '')} {row.get('area', '')}"
+            ),
+            curated=False,
+        )
+        if use_hls:
+            hls_results.append(entry)
+        else:
+            snap_results.append(entry)
+    return hls_results + snap_results
+
+
+def _fetch_fl511_us() -> list[dict[str, Any]]:
+    return _fetch_ibi_511(
+        prefix="pub-us-fl511",
+        base_url="https://fl511.com",
+        provider="Florida DOT (FL511)",
+        country="United States",
+        default_city="Florida",
+        state_tags="florida fl miami orlando tampa jacksonville usa",
+        length=250,
+    )
+
+
+def _fetch_georgia_511_us() -> list[dict[str, Any]]:
+    return _fetch_ibi_511(
+        prefix="pub-us-511ga",
+        base_url="https://511ga.org",
+        provider="Georgia DOT (511GA)",
+        country="United States",
+        default_city="Atlanta",
+        state_tags="georgia ga atlanta savannah usa",
+        length=250,
+    )
+
+
+def _fetch_nevada_roads_us() -> list[dict[str, Any]]:
+    return _fetch_ibi_511(
+        prefix="pub-us-nvroads",
+        base_url="https://www.nvroads.com",
+        provider="Nevada DOT (NVroads)",
+        country="United States",
+        default_city="Las Vegas",
+        state_tags="nevada nv las vegas reno usa hls",
+        length=250,
+        allow_hls=True,
+    )
+
+
+def _fetch_louisiana_511_us() -> list[dict[str, Any]]:
+    """Louisiana DOTD 511LA keyless live HLS traffic cameras (~336 cams)."""
+    return _fetch_ibi_511(
+        prefix="pub-us-511la",
+        base_url="https://www.511la.org",
+        provider="Louisiana DOTD (511LA)",
+        country="United States",
+        default_city="New Orleans",
+        state_tags="louisiana la new orleans baton rouge shreveport lafayette usa hls",
+        length=300,
+        allow_hls=True,
+    )
+
+
+def _fetch_ontario_511_ca() -> list[dict[str, Any]]:
+    return _fetch_ibi_511(
+        prefix="pub-ca-511on",
+        base_url="https://511on.ca",
+        provider="Ontario 511 (MTO)",
+        country="Canada",
+        default_city="Toronto",
+        state_tags="canada ontario toronto ottawa gta highway 401",
+        length=300,
+    )
+
+
+def _fetch_drivebc_ca() -> list[dict[str, Any]]:
+    """DriveBC (British Columbia) highway webcams JSON API (~1,073 cams)."""
+    data = _http_get_json(
+        "https://www.drivebc.ca/api/webcams/",
+        timeout=_API_TIMEOUT_SECONDS,
+        max_bytes=4_500_000,
+    )
+    if not isinstance(data, list):
+        return []
+    results: list[dict[str, Any]] = []
+    for item in data[:400]:
+        if not isinstance(item, dict):
+            continue
+        if item.get("is_on") is False:
+            continue
+        cid = str(item.get("id") or "").strip()
+        if not cid:
+            continue
+        links = item.get("links") or {}
+        img_path = str(links.get("imageDisplay") or f"/images/{cid}.jpg").strip()
+        img_url = img_path if img_path.startswith("https://") else f"https://www.drivebc.ca/{img_path.lstrip('/')}"
+        region_name = str(item.get("region_name") or "Vancouver").strip()
+        city = "Vancouver" if "lower mainland" in region_name.lower() else region_name
+        name = str(item.get("name") or f"BC Highway Cam {cid}").strip()
+        hwy = str(item.get("highway_display") or "").strip()
+        results.append(
+            _entry(
+                f"pub-ca-bc-{cid}",
+                f"{city} — {name}",
+                city,
+                "Canada",
+                "North America",
+                "DriveBC (BC Ministry of Transportation)",
+                img_url,
+                category="traffic",
+                attribution="Official public highway camera (DriveBC)",
+                tags=f"canada british columbia bc vancouver highway traffic {region_name} {hwy}",
+                curated=False,
+            )
+        )
+    return results
+
+
+def _fetch_calgary_open_ca() -> list[dict[str, Any]]:
+    """City of Calgary Open Data traffic cameras JSON API (~219 cams)."""
+    data = _http_get_json(
+        "https://data.calgary.ca/resource/k7p9-kppz.json?$limit=300",
+        timeout=_API_TIMEOUT_SECONDS,
+    )
+    if not isinstance(data, list):
+        return []
+    results: list[dict[str, Any]] = []
+    for idx, row in enumerate(data):
+        if not isinstance(row, dict):
+            continue
+        cam_url = row.get("camera_url")
+        img_url = str(cam_url.get("url") if isinstance(cam_url, dict) else (cam_url or "")).strip()
+        if not img_url.startswith("https://"):
+            continue
+        loc = str(row.get("camera_location") or f"Calgary Cam {idx}").strip()
+        quad = str(row.get("quadrant") or "").strip()
+        slug = re.sub(r"[^a-z0-9]+", "-", img_url.rsplit("/", 1)[-1].lower()).strip("-") or str(idx)
+        results.append(
+            _entry(
+                f"pub-ca-yyc-{slug}",
+                f"Calgary — {loc}",
+                "Calgary",
+                "Canada",
+                "North America",
+                "City of Calgary Open Data",
+                img_url,
+                category="traffic",
+                attribution="Official public traffic camera (City of Calgary Open Data)",
+                tags=f"canada alberta calgary traffic {quad} {loc}",
+                curated=False,
+            )
+        )
+    return results
+
+
+# --- ASIA, OCEANIA, AFRICA ---
+
+def _fetch_hk_td() -> list[dict[str, Any]]:
+    """Hong Kong Transport Department open XML feed (~1,015 live Hong Kong traffic cams)."""
+    raw = _http_get_bytes(
+        "https://static.data.gov.hk/td/traffic-snapshot-images/code/Traffic_Camera_Locations_En.xml",
+        timeout=_API_TIMEOUT_SECONDS,
+    )
+    root = ET.fromstring(raw)
+    results: list[dict[str, Any]] = []
+    for img_el in root.findall(".//image"):
+        key = (img_el.findtext("key") or "").strip()
+        url = (img_el.findtext("url") or "").strip()
+        if not key or not url.startswith("https://"):
+            continue
+        desc = (img_el.findtext("description") or f"Traffic Camera {key}").strip()
+        district = (img_el.findtext("district") or "").strip()
+        hk_region = (img_el.findtext("region") or "").strip()
+        results.append(
+            _entry(
+                f"pub-hk-td-{key.lower()}",
+                f"Hong Kong — {desc}",
+                "Hong Kong",
+                "Hong Kong",
+                "Asia",
+                "Hong Kong Transport Department",
+                url,
+                category="traffic",
+                attribution="Official public traffic camera (HKSAR Transport Dept)",
+                tags=f"hong kong hk china asia traffic {hk_region} {district} {key}",
+                curated=False,
+            )
+        )
+    return results
+
+
+def _fetch_singapore_lta() -> list[dict[str, Any]]:
+    """Singapore LTA / data.gov.sg open Traffic Images API (no key required)."""
+    data = _http_get_json(
+        "https://api.data.gov.sg/v1/transport/traffic-images",
+        timeout=_API_TIMEOUT_SECONDS,
+    )
+    items = data.get("items", []) if isinstance(data, dict) else []
+    if not items or not isinstance(items[0], dict):
+        return []
+    cams = items[0].get("cameras") or []
+    results: list[dict[str, Any]] = []
+    for cam in cams:
+        img_url = str(cam.get("image") or "").strip()
+        cam_id = str(cam.get("camera_id") or "").strip()
+        if not img_url.startswith("https://") or not cam_id:
+            continue
+        results.append(
+            _entry(
+                f"pub-sg-{cam_id}",
+                f"Singapore — LTA Traffic Cam #{cam_id}",
+                "Singapore",
+                "Singapore",
+                "Asia",
+                "LTA / data.gov.sg",
+                img_url,
+                category="traffic",
+                attribution="Public open-data traffic camera (Singapore LTA)",
+                tags=f"singapore asia expressway traffic lta {cam_id}",
+                curated=False,
+            )
+        )
+    return results
+
+
+def _fetch_au_nsw_livetraffic() -> list[dict[str, Any]]:
+    """Transport for NSW Live Traffic GeoJSON API (~253 Sydney & NSW cams)."""
+    data = _http_get_json(
+        "https://data.livetraffic.com/cameras/traffic-cam.json",
+        timeout=_API_TIMEOUT_SECONDS,
+    )
+    feats = data.get("features", []) if isinstance(data, dict) else []
+    results: list[dict[str, Any]] = []
+    for feat in feats:
+        props = feat.get("properties") or {}
+        img_url = str(props.get("href") or "").strip()
+        if not img_url.startswith("https://"):
+            continue
+        cid = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(feat.get("id") or len(results))).strip("-").lower()
+        title = str(props.get("title") or "NSW Traffic Cam").strip()
+        nsw_reg = str(props.get("region") or "Sydney").strip()
+        city = "Sydney" if "syd" in nsw_reg.lower() else nsw_reg
+        view = str(props.get("view") or "").strip()
+        results.append(
+            _entry(
+                f"pub-au-nsw-{cid}",
+                f"{city} — {title}",
+                city,
+                "Australia",
+                "Oceania",
+                "Transport for NSW",
+                img_url,
+                category="traffic",
+                attribution="Official public traffic camera (Transport for NSW)",
+                tags=f"australia nsw sydney oceania traffic {nsw_reg} {view}",
+                curated=False,
+            )
+        )
+    return results
+
+
+def _fetch_nz_nzta() -> list[dict[str, Any]]:
+    """Waka Kotahi New Zealand Transport Agency (NZTA) REST XML API (~313 cams)."""
+    raw = _http_get_bytes(
+        "https://trafficnz.info/service/traffic/rest/4/cameras/all",
+        timeout=5.5,
+    )
+    root = ET.fromstring(raw)
+    results: list[dict[str, Any]] = []
+    for cam_el in root.findall(".//camera"):
+        if (cam_el.findtext("offline") or "").strip().lower() == "true":
+            continue
+        if (cam_el.findtext("underMaintenance") or "").strip().lower() == "true":
+            continue
+        cid = (cam_el.findtext("id") or "").strip()
+        img_path = (cam_el.findtext("imageUrl") or "").strip()
+        if not cid or not img_path:
+            continue
+        img_url = (
+            img_path
+            if img_path.startswith("https://")
+            else f"https://www.trafficnz.info/{img_path.lstrip('/')}"
+        )
+        name = (cam_el.findtext("name") or f"NZTA Cam {cid}").strip()
+        hwy = (cam_el.findtext("highway") or "").strip()
+        desc = (cam_el.findtext("description") or "").strip()
+        region_hint = (cam_el.findtext("region") or "").strip()
+        city = region_hint or ("Auckland" if "auckland" in desc.lower() else ("Wellington" if "wellington" in desc.lower() else "New Zealand"))
+        results.append(
+            _entry(
+                f"pub-nz-nzta-{cid}",
+                f"{city} — {hwy} {name}".strip() if hwy else f"{city} — {name}",
+                city,
+                "New Zealand",
+                "Oceania",
+                "Waka Kotahi NZTA",
+                img_url,
+                category="traffic",
+                attribution="Official public traffic camera (Waka Kotahi NZTA)",
+                tags=f"new zealand nz oceania highway traffic {hwy} {desc}",
+                curated=False,
+            )
+        )
+    return results
+
+
+def _za_city_from_coords(lat: float, lon: float) -> str:
+    if lat < -32.0 and lon < 21.0:
+        return "Cape Town"
+    if -26.8 <= lat <= -25.9 and 27.5 <= lon <= 28.6:
+        return "Johannesburg"
+    if -25.9 < lat <= -25.4 and 27.8 <= lon <= 28.6:
+        return "Pretoria"
+    if -30.5 <= lat <= -29.3 and 30.2 <= lon <= 31.4:
+        return "Durban"
+    if -34.2 <= lat <= -33.6 and 25.2 <= lon <= 26.0:
+        return "Gqeberha"
+    return "South Africa"
+
+
+def _fetch_za_sanral_itraffic() -> list[dict[str, Any]]:
+    """South Africa SANRAL i-TRAFFIC highway cameras JSON API (~1,242 cams, 250 indexed)."""
+    data = _http_get_json(
+        "https://www.i-traffic.co.za/map/mapIcons/Cameras",
+        timeout=_API_TIMEOUT_SECONDS,
+    )
+    items = data.get("item2", data) if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        return []
+    results: list[dict[str, Any]] = []
+    # Sample evenly across provinces (Western Cape, Gauteng, KwaZulu-Natal, Eastern Cape)
+    step = max(1, len(items) // 250)
+    for row in items[::step][:250]:
+        if not isinstance(row, dict):
+            continue
+        item_id = str(row.get("itemId") or "").strip()
+        if not item_id:
+            continue
+        loc = row.get("location")
+        lat, lon = 0.0, 0.0
+        if isinstance(loc, list) and len(loc) >= 2:
+            try:
+                lat, lon = float(loc[0]), float(loc[1])
+            except (TypeError, ValueError):
+                pass
+        city = _za_city_from_coords(lat, lon)
+        img_url = f"https://www.i-traffic.co.za/map/Cctv/{item_id}"
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", item_id).strip("-").lower()
+        results.append(
+            _entry(
+                f"pub-za-sanral-{slug}",
+                f"{city} — SANRAL Highway Cam {item_id}",
+                city,
+                "South Africa",
+                "Africa & Middle East",
+                "SANRAL i-TRAFFIC",
+                img_url,
+                category="traffic",
+                attribution="Official public highway camera (SANRAL i-TRAFFIC)",
+                tags=f"south africa africa highway traffic sanral {city}",
+                curated=False,
+            )
+        )
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Optional Windy Webcams API v3 (only active when WINDY_API_KEY env is set)
+# ---------------------------------------------------------------------------
+
+def _is_windy_configured() -> bool:
+    return bool(os.environ.get("WINDY_API_KEY", "").strip())
+
+
+def _map_continent_to_region(country_code: str, continent: str) -> str:
+    cc = (country_code or "").upper()
+    if cc == "PT":
+        return "Portugal & Azores"
+    cont = (continent or "").upper()
+    mapping = {
+        "EU": "Europe",
+        "NA": "North America",
+        "SA": "South America",
+        "AS": "Asia",
+        "OC": "Oceania",
+        "AF": "Africa & Middle East",
+        "AN": "Antarctica & Arctic",
+    }
+    return mapping.get(cont, "Europe")
+
+
+def _fetch_windy_v3(query: str = "") -> list[dict[str, Any]]:
+    """Query Windy Webcams API v3 when user configures WINDY_API_KEY."""
+    api_key = os.environ.get("WINDY_API_KEY", "").strip()
+    if not api_key:
+        return []
+    params: dict[str, str] = {
+        "include": "images,location",
+        "limit": "30",
+    }
+    url = "https://api.windy.com/webcams/api/v3/webcams?" + urllib.parse.urlencode(params)
+    data = _http_get_json(
+        url,
+        headers={"x-windy-api-key": api_key},
+        timeout=_API_TIMEOUT_SECONDS,
+    )
+    webcams = data.get("webcams")
+    if webcams is None and isinstance(data.get("result"), dict):
+        webcams = data["result"].get("webcams")
+    if not isinstance(webcams, list):
+        return []
+
+    results: list[dict[str, Any]] = []
+    for wc in webcams:
+        if not isinstance(wc, dict):
+            continue
+        wid = str(wc.get("webcamId") or wc.get("id") or "").strip()
+        if not wid:
+            continue
+        images = wc.get("images") or {}
+        current = images.get("current") or {}
+        img_url = str(current.get("preview") or current.get("thumbnail") or "").strip()
+        if not img_url.startswith("https://"):
+            continue
+        loc = wc.get("location") or {}
+        city = str(loc.get("city") or loc.get("region") or "Unknown").strip()
+        country = str(loc.get("country") or "").strip()
+        cc = str(loc.get("country_code") or loc.get("countryCode") or "").strip()
+        continent = str(loc.get("continent_code") or loc.get("continentCode") or "").strip()
+        title = str(wc.get("title") or f"{city} Webcam").strip()
+        results.append(
+            _entry(
+                f"pub-windy-{wid}",
+                title,
+                city,
+                country,
+                _map_continent_to_region(cc, continent),
+                "Windy Webcams",
+                img_url,
+                category="scenic",
+                attribution="Public webcam via Windy Webcams API v3",
+                tags=f"{loc.get('region', '')} {cc}",
+                curated=False,
+            )
+        )
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Public API & Smart Source Selection / Ranking
+# ---------------------------------------------------------------------------
+
+def list_regions() -> list[str]:
+    """Return the ordered list of supported worldwide camera regions."""
+    return list(REGIONS)
+
+
+_LIVE_VIDEO_API_KEYS: tuple[str, ...] = (
+    "tfl_london",
+    "caltrans_ca",
+    "nevada_roads_us",
+    "louisiana_511_us",
+    "iowa_dot",
+    "deldot_de",
+)
+
+_ALL_LIVE_REGISTRY: dict[str, tuple[Any, float]] = {
+    "tfl_london": (_fetch_tfl_london, _CACHE_TTL_SECONDS),
+    "digitraffic_fi": (_fetch_digitraffic_fi, _CACHE_TTL_SECONDS),
+    "iceland_vegagerdin": (_fetch_iceland_vegagerdin, _CACHE_TTL_SECONDS),
+    "euskadi_es": (_fetch_euskadi_es, _CACHE_TTL_SECONDS),
+    "eismoinfo_lt": (_fetch_eismoinfo_lt, _CACHE_TTL_SECONDS),
+    "cita_lu": (_fetch_cita_lu, _CACHE_TTL_SECONDS),
+    "opendatahub_a22_it": (_fetch_opendatahub_a22_it, _CACHE_TTL_SECONDS),
+    "caltrans_ca": (_fetch_caltrans_ca, _CALTRANS_CACHE_TTL_SECONDS),
+    "austin_tx": (_fetch_austin_tx, _CACHE_TTL_SECONDS),
+    "seattle_sdot": (_fetch_seattle_sdot, _CACHE_TTL_SECONDS),
+    "wsdot_wa": (_fetch_wsdot_wa, _CACHE_TTL_SECONDS),
+    "iowa_dot": (_fetch_iowa_dot, _CACHE_TTL_SECONDS),
+    "deldot_de": (_fetch_deldot_de, _CACHE_TTL_SECONDS),
+    "fl511_us": (_fetch_fl511_us, _CACHE_TTL_SECONDS),
+    "georgia_511_us": (_fetch_georgia_511_us, _CACHE_TTL_SECONDS),
+    "nevada_roads_us": (_fetch_nevada_roads_us, _CACHE_TTL_SECONDS),
+    "louisiana_511_us": (_fetch_louisiana_511_us, _CACHE_TTL_SECONDS),
+    "ontario_511_ca": (_fetch_ontario_511_ca, _CACHE_TTL_SECONDS),
+    "drivebc_ca": (_fetch_drivebc_ca, _CACHE_TTL_SECONDS),
+    "calgary_open_ca": (_fetch_calgary_open_ca, _CACHE_TTL_SECONDS),
+    "hk_td": (_fetch_hk_td, _CACHE_TTL_SECONDS),
+    "singapore_lta": (_fetch_singapore_lta, _CACHE_TTL_SECONDS),
+    "au_nsw_livetraffic": (_fetch_au_nsw_livetraffic, _CACHE_TTL_SECONDS),
+    "nz_nzta": (_fetch_nz_nzta, _CACHE_TTL_SECONDS),
+    "za_sanral_itraffic": (_fetch_za_sanral_itraffic, _CACHE_TTL_SECONDS),
+}
+
+
+def _select_live_sources(
+    region_norm: str,
+    query_norm: str,
+    *,
+    live_only: bool = False,
+) -> list[tuple[str, Any, float]]:
+    """Pick relevant live open-data APIs based on region, query, and live_only flag."""
+    chosen_keys: list[str] = []
+
+    def add(key: str) -> None:
+        if key in _ALL_LIVE_REGISTRY and key not in chosen_keys:
+            chosen_keys.append(key)
+
+    want_live_only = bool(live_only) or region_norm == "live video"
+    eff_region = "" if region_norm in ("all", "live video") else region_norm
+    want_all = not eff_region
+    want_traffic = eff_region == "traffic"
+
+    if want_live_only:
+        # Fast path: only query open-data APIs that deliver continuous video (HLS / live MP4)
+        if eff_region == "europe":
+            add("tfl_london")
+        elif eff_region == "north america":
+            for k in ("caltrans_ca", "nevada_roads_us", "louisiana_511_us", "iowa_dot", "deldot_de"):
+                add(k)
+        elif want_all or want_traffic:
+            for k in _LIVE_VIDEO_API_KEYS:
+                add(k)
+    elif want_all and not query_norm:
+        # Prioritize live-video APIs alongside a diverse worldwide mix
+        for k in (
+            "tfl_london",
+            "caltrans_ca",
+            "nevada_roads_us",
+            "louisiana_511_us",
+            "iowa_dot",
+            "deldot_de",
+            "digitraffic_fi",
+            "iceland_vegagerdin",
+            "hk_td",
+            "singapore_lta",
+            "au_nsw_livetraffic",
+            "ontario_511_ca",
+            "drivebc_ca",
+            "za_sanral_itraffic",
+        ):
+            add(k)
+    elif want_traffic:
+        for k in (
+            "tfl_london",
+            "caltrans_ca",
+            "nevada_roads_us",
+            "louisiana_511_us",
+            "iowa_dot",
+            "deldot_de",
+            "digitraffic_fi",
+            "euskadi_es",
+            "eismoinfo_lt",
+            "cita_lu",
+            "opendatahub_a22_it",
+            "austin_tx",
+            "seattle_sdot",
+            "ontario_511_ca",
+            "drivebc_ca",
+            "hk_td",
+            "singapore_lta",
+            "au_nsw_livetraffic",
+            "za_sanral_itraffic",
+        ):
+            add(k)
+    elif eff_region == "europe":
+        for k in (
+            "tfl_london",
+            "digitraffic_fi",
+            "iceland_vegagerdin",
+            "euskadi_es",
+            "eismoinfo_lt",
+            "cita_lu",
+            "opendatahub_a22_it",
+        ):
+            add(k)
+    elif eff_region == "north america":
+        for k in (
+            "caltrans_ca",
+            "nevada_roads_us",
+            "louisiana_511_us",
+            "iowa_dot",
+            "deldot_de",
+            "seattle_sdot",
+            "austin_tx",
+            "ontario_511_ca",
+            "drivebc_ca",
+            "fl511_us",
+            "georgia_511_us",
+            "calgary_open_ca",
+        ):
+            add(k)
+    elif eff_region == "asia":
+        add("hk_td")
+        add("singapore_lta")
+    elif eff_region == "oceania":
+        add("au_nsw_livetraffic")
+        add("nz_nzta")
+    elif eff_region == "africa & middle east":
+        add("za_sanral_itraffic")
+
+    # Query-aware routing (activates matching regional APIs even under "All")
+    if query_norm:
+        query_routing: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
+            (("london", "uk", "england", "britain", "tfl"), ("tfl_london",)),
+            (("finland", "helsinki", "espoo", "tampere", "turku", "lapland", "suomi"), ("digitraffic_fi",)),
+            (("iceland", "reykjavik", "keflavik", "akureyri"), ("iceland_vegagerdin",)),
+            (("spain", "espana", "bilbao", "basque", "euskadi", "san sebastian", "vitoria"), ("euskadi_es",)),
+            (("lithuania", "vilnius", "kaunas", "klaipeda", "lietuva"), ("eismoinfo_lt",)),
+            (("luxembourg", "luxemburg", "cita"), ("cita_lu",)),
+            (("italy", "italia", "brenner", "bolzano", "trento", "verona", "a22"), ("opendatahub_a22_it",)),
+            (("california", "san francisco", "los angeles", "san diego", "sacramento", "oakland", "caltrans", "bay area", "hollywood", "orange county", "eureka", "fresno", "san luis obispo", "salinas", "stockton", "san bernardino", "sf", "la"), ("caltrans_ca",)),
+            (("austin", "texas", "tx"), ("austin_tx",)),
+            (("seattle", "washington", "wa", "tacoma", "bellevue", "spokane"), ("seattle_sdot",)),
+            (("wsdot",), ("seattle_sdot", "wsdot_wa")),
+            (("iowa", "des moines", "sioux city", "cedar rapids", "council bluffs"), ("iowa_dot",)),
+            (("delaware", "wilmington", "dover", "deldot", "bethany beach"), ("deldot_de",)),
+            (("florida", "miami", "orlando", "tampa", "jacksonville", "sarasota", "fl511"), ("fl511_us",)),
+            (("georgia", "atlanta", "savannah", "511ga"), ("georgia_511_us",)),
+            (("nevada", "las vegas", "vegas", "reno", "winnemucca", "nvroads"), ("nevada_roads_us",)),
+            (("louisiana", "new orleans", "baton rouge", "shreveport", "lafayette", "511la"), ("louisiana_511_us",)),
+            (("ontario", "toronto", "ottawa", "hamilton", "mississauga", "401", "canada"), ("ontario_511_ca",)),
+            (("vancouver", "british columbia", "bc", "kelowna", "victoria", "drivebc", "canada"), ("drivebc_ca",)),
+            (("calgary", "alberta", "yyc", "canada"), ("calgary_open_ca",)),
+            (("hong kong", "hk", "kowloon", "wan chai", "central"), ("hk_td",)),
+            (("singapore", "sg", "lta"), ("singapore_lta",)),
+            (("sydney", "australia", "nsw", "wollongong", "newcastle"), ("au_nsw_livetraffic",)),
+            (("new zealand", "nz", "auckland", "wellington", "christchurch", "queenstown", "nzta"), ("nz_nzta",)),
+            (("south africa", "cape town", "johannesburg", "pretoria", "durban", "gqeberha", "sanral", "africa"), ("za_sanral_itraffic",)),
+            (("hls", "live", "video", "mp4", "stream", "livestream"), _LIVE_VIDEO_API_KEYS),
+            (("traffic", "highway", "motorway"), ("tfl_london", "caltrans_ca", "nevada_roads_us", "louisiana_511_us", "iowa_dot", "deldot_de", "digitraffic_fi", "austin_tx", "seattle_sdot", "ontario_511_ca", "hk_td", "au_nsw_livetraffic", "nz_nzta")),
+        ]
+        query_token_set = set(re.split(r"[\s,/+-]+", query_norm))
+        matched_hint = False
+        for hints, api_keys in query_routing:
+            if any((h in query_norm if " " in h else h in query_token_set) for h in hints):
+                matched_hint = True
+                for k in api_keys:
+                    if not want_live_only or k in _LIVE_VIDEO_API_KEYS:
+                        add(k)
+        # If query didn't match a specific country/city hint under "All", include core fast APIs
+        if want_all and not matched_hint:
+            fallback_keys = (
+                _LIVE_VIDEO_API_KEYS
+                if want_live_only
+                else ("tfl_london", "caltrans_ca", "nevada_roads_us", "louisiana_511_us", "deldot_de", "digitraffic_fi", "iceland_vegagerdin", "hk_td", "singapore_lta", "au_nsw_livetraffic", "seattle_sdot", "ontario_511_ca", "drivebc_ca")
+            )
+            for k in fallback_keys:
+                add(k)
+
+    selected: list[tuple[str, Any, float]] = [
+        (k, _ALL_LIVE_REGISTRY[k][0], _ALL_LIVE_REGISTRY[k][1])
+        for k in chosen_keys
+    ]
+    if _is_windy_configured() and not want_live_only:
+        selected.append(("windy_v3", lambda: _fetch_windy_v3(query_norm), _CACHE_TTL_SECONDS))
+    return selected
+
+
+def _matches_filter(
+    cam: dict[str, Any],
+    query_tokens: list[str],
+    region_norm: str,
+    *,
+    live_only: bool = False,
+) -> bool:
+    if live_only and not _is_live_video(cam):
+        return False
+    if region_norm and region_norm not in ("all", "live video"):
+        if region_norm == "traffic":
+            if _normalize_text(cam.get("category", "")) != "traffic":
+                return False
+        elif _normalize_text(cam.get("region", "")) != region_norm:
+            return False
+    if not query_tokens:
+        return True
+    haystack = _search_haystack(cam)
+    return all(tok in haystack for tok in query_tokens)
+
+
+def _relevance_score(cam: dict[str, Any], query_norm: str, query_tokens: list[str]) -> tuple[int, int, int]:
+    """Higher tuple = better search match (prioritizes live video streams)."""
+    city_norm = _normalize_text(cam.get("city", ""))
+    country_norm = _normalize_text(cam.get("country", ""))
+    name_norm = _normalize_text(cam.get("name", ""))
+    score = 0
+    if city_norm == query_norm:
+        score += 120
+    elif country_norm == query_norm:
+        score += 90
+    else:
+        for tok in query_tokens:
+            if tok == city_norm or city_norm.startswith(tok):
+                score += 55
+            elif tok in city_norm:
+                score += 35
+            if tok == country_norm or country_norm.startswith(tok):
+                score += 45
+            if tok in name_norm:
+                score += 20
+    if cam.get("_curated"):
+        score += 30
+    is_live = _is_live_video(cam)
+    if is_live:
+        score += 25
+    return (score, 1 if is_live else 0, 1 if cam.get("_curated") else 0)
+
+
+def _interleave_diverse(
+    cameras: list[dict[str, Any]],
+    *,
+    key_fn: Any,
+    ordered_keys: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Round-robin interleave cameras across buckets so no single region/country dominates."""
+    buckets: dict[str, list[dict[str, Any]]] = {}
+    for cam in cameras:
+        k = key_fn(cam)
+        buckets.setdefault(k, []).append(cam)
+    keys = list(ordered_keys) if ordered_keys else list(buckets.keys())
+    for k in buckets:
+        if k not in keys:
+            keys.append(k)
+    out: list[dict[str, Any]] = []
+    while any(buckets.values()):
+        for k in keys:
+            if buckets.get(k):
+                out.append(buckets[k].pop(0))
+    return out
+
+
+def search_public_cameras(
+    query: str = "",
+    region: str = "",
+    limit: int = 60,
+    live_apis: bool = True,
+    live_only: bool = False,
+) -> dict[str, Any]:
+    """Search curated verified public cameras + live free open-data camera APIs.
+
+    Args:
+        query: Accent-insensitive, case-insensitive search string matching
+            across name, city, country, region, category, provider, and aliases.
+        region: Optional region name from `list_regions()` ("" or "All" for all,
+            "Live Video" for continuous HLS/MJPEG/MP4 livestreams only,
+            "Traffic" for official traffic cameras worldwide).
+        limit: Maximum number of cameras returned (default 60, clamped to 1..200).
+        live_apis: Whether to also query live open-data government APIs
+            (cached in memory with short timeouts; defaults to True).
+        live_only: When True (or when region is "Live Video"), restrict results
+            strictly to continuous live video streams (hls/mjpeg/video).
+
+    Returns:
+        Dictionary with `cameras`, `regions`, `total`, `live_video_count`,
+        `sources`, and `windy_configured`.
+    """
+    try:
+        clamped_limit = max(1, min(200, int(limit)))
+    except (TypeError, ValueError):
+        clamped_limit = 60
+
+    query_norm = _normalize_text(query)
+    query_tokens = [tok for tok in re.split(r"[\s,/+-]+", query_norm) if tok]
+    region_norm = _normalize_text(region)
+    effective_live_only = bool(live_only) or region_norm == "live video"
+    if region_norm in ("all", "live video"):
+        effective_region = ""
+    else:
+        effective_region = region_norm
+
+    active_sources: list[str] = ["curated_verified"]
+    live_cameras: list[dict[str, Any]] = []
+
+    if live_apis:
+        plan = _select_live_sources(region_norm, query_norm, live_only=effective_live_only)
+        if plan:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(14, len(plan))) as pool:
+                fut_map = {
+                    pool.submit(_cached_fetch, src_name, fn, ttl=ttl): src_name
+                    for src_name, fn, ttl in plan
+                }
+                by_source: dict[str, tuple[list[dict[str, Any]], bool]] = {}
+                for fut in concurrent.futures.as_completed(fut_map):
+                    src_name = fut_map[fut]
+                    try:
+                        by_source[src_name] = fut.result()
+                    except Exception:
+                        by_source[src_name] = ([], False)
+
+                for src_name, _, _ in plan:
+                    cams, ok = by_source.get(src_name, ([], False))
+                    if ok:
+                        active_sources.append(src_name)
+                        live_cameras.extend(cams)
+
+    # Deduplicate across curated + live APIs by ID and normalized stream_url
+    seen_ids: set[str] = set()
+    seen_urls: set[str] = set()
+    matched_raw: list[dict[str, Any]] = []
+
+    curated_live = [c for c in _CURATED_RAW if _is_live_video(c)]
+    curated_snap = [c for c in _CURATED_RAW if not _is_live_video(c)]
+    api_live = [c for c in live_cameras if _is_live_video(c)]
+    api_snap = [c for c in live_cameras if not _is_live_video(c)]
+
+    if not query_tokens and not effective_region:
+        # Prioritize continuous live video streams above static snapshots, diversified globally
+        curated_live_diverse = _interleave_diverse(
+            curated_live,
+            key_fn=lambda c: (c["region"], c["provider"]),
+            ordered_keys=[
+                ("Space / Earth", "NASA Public Media"),
+                ("Europe", "Transport for London (TfL)"),
+                ("South America", "Motiva Rodovias (CCR RioSP)"),
+            ],
+        )
+        api_live_diverse = _interleave_diverse(
+            api_live,
+            key_fn=lambda c: (c["country"], c["provider"]),
+        )
+        curated_snap_non_traffic = _interleave_diverse(
+            [c for c in curated_snap if c.get("category") != "traffic"],
+            key_fn=lambda c: c["region"],
+            ordered_keys=_GEO_REGIONS,
+        )
+        curated_snap_traffic = _interleave_diverse(
+            [c for c in curated_snap if c.get("category") == "traffic"],
+            key_fn=lambda c: c["country"],
+        )
+        curated_snap_blended: list[dict[str, Any]] = []
+        i_nt = i_tr = 0
+        while i_nt < len(curated_snap_non_traffic) or i_tr < len(curated_snap_traffic):
+            for _ in range(2):
+                if i_nt < len(curated_snap_non_traffic):
+                    curated_snap_blended.append(curated_snap_non_traffic[i_nt])
+                    i_nt += 1
+            if i_tr < len(curated_snap_traffic):
+                curated_snap_blended.append(curated_snap_traffic[i_tr])
+                i_tr += 1
+        api_snap_diverse = _interleave_diverse(api_snap, key_fn=lambda c: c["country"])
+        candidates = curated_live_diverse + api_live_diverse + curated_snap_blended + api_snap_diverse
+    elif not query_tokens and effective_region == "traffic":
+        curated_live_tr = _interleave_diverse(
+            [c for c in curated_live if c.get("category") == "traffic"],
+            key_fn=lambda c: (c["country"], c["provider"]),
+        )
+        api_live_tr = _interleave_diverse(
+            [c for c in api_live if c.get("category") == "traffic"],
+            key_fn=lambda c: (c["country"], c["provider"]),
+        )
+        curated_snap_tr = _interleave_diverse(
+            [c for c in curated_snap if c.get("category") == "traffic"],
+            key_fn=lambda c: c["country"],
+        )
+        api_snap_tr = _interleave_diverse(
+            [c for c in api_snap if c.get("category") == "traffic"],
+            key_fn=lambda c: c["country"],
+        )
+        candidates = curated_live_tr + api_live_tr + curated_snap_tr + api_snap_tr
+    elif not query_tokens:
+        # Specific geographic region browse: live video first, then diverse curated & API snapshots
+        curated_live_reg = _interleave_diverse(curated_live, key_fn=lambda c: (c["country"], c["provider"]))
+        api_live_reg = _interleave_diverse(api_live, key_fn=lambda c: (c["country"], c["provider"]))
+        curated_snap_reg = _interleave_diverse(curated_snap, key_fn=lambda c: (c["country"], c.get("category", "scenic")))
+        api_snap_reg = _interleave_diverse(api_snap, key_fn=lambda c: c["country"])
+        candidates = curated_live_reg + api_live_reg + curated_snap_reg + api_snap_reg
+    else:
+        candidates = list(_CURATED_RAW) + live_cameras
+
+    for cam in candidates:
+        if not _matches_filter(cam, query_tokens, effective_region, live_only=effective_live_only):
+            continue
+        cid = cam["id"]
+        url_key = cam["stream_url"].strip().lower()
+        if cid in seen_ids or url_key in seen_urls:
+            continue
+        seen_ids.add(cid)
+        seen_urls.add(url_key)
+        matched_raw.append(cam)
+
+    if query_tokens:
+        matched_raw.sort(
+            key=lambda c: _relevance_score(c, query_norm, query_tokens),
+            reverse=True,
+        )
+
+    live_video_count = sum(1 for c in matched_raw if _is_live_video(c))
+    matched_public = [_public_record(c) for c in matched_raw[:clamped_limit]]
+    return {
+        "cameras": matched_public,
+        "regions": list_regions(),
+        "total": len(matched_raw),
+        "live_video_count": live_video_count,
+        "sources": active_sources,
+        "windy_configured": _is_windy_configured(),
+    }
+
+
+def get_public_camera(camera_id: str) -> dict[str, Any] | None:
+    """Look up a single public camera by ID from the curated catalog or cached live feeds."""
+    target = str(camera_id or "").strip()
+    if not target:
+        return None
+    for cam in _CURATED_RAW:
+        if cam["id"] == target:
+            return _public_record(cam)
+    with _cache_lock:
+        for _, items in _api_cache.values():
+            for cam in items:
+                if cam["id"] == target:
+                    return _public_record(cam)
+    return None
