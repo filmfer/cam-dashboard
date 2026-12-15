@@ -534,10 +534,66 @@ class handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
 
-    def do_GET(self) -> None:
+    def _resolve_request(self) -> tuple[str, dict[str, list[str]]]:
         parsed = urlsplit(self.path)
-        path = parsed.path.rstrip("/") or "/"
         query = parse_qs(parsed.query, keep_blank_values=True)
+        override = (query.get("__route") or [""])[0].strip()
+        if override:
+            raw_path = urlsplit(override).path
+        else:
+            raw_path = parsed.path
+        path = raw_path.rstrip("/") or "/"
+        return path, query
+
+    def _serve_static(self, rel_name: str, head_only: bool = False) -> None:
+        allowed = {
+            "index.html": "text/html; charset=utf-8",
+            "styles.css": "text/css; charset=utf-8",
+            "app.js": "application/javascript; charset=utf-8",
+        }
+        content_type = allowed.get(rel_name)
+        if not content_type:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Static asset not found: {rel_name}")
+            return
+        static_path = os.path.join(_ROOT_DIR, "static", rel_name)
+        if not os.path.isfile(static_path):
+            self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Static file missing: {rel_name}")
+            return
+        with open(static_path, "rb") as fh:
+            data = fh.read()
+        self.send_response(HTTPStatus.OK)
+        self._send_common_headers(cors=False)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "public, max-age=60")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(data)
+
+    def do_HEAD(self) -> None:
+        path, _ = self._resolve_request()
+        if path in ("/", "/index.html", "/static/index.html"):
+            self._serve_static("index.html", head_only=True)
+            return
+        if path.startswith("/static/"):
+            self._serve_static(path[len("/static/"):], head_only=True)
+            return
+        self.send_response(HTTPStatus.OK if path == "/api/health" else HTTPStatus.NOT_FOUND)
+        self._send_common_headers(cors=True)
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        path, query = self._resolve_request()
+
+        if path in ("/", "/index.html", "/static/index.html"):
+            self._serve_static("index.html")
+            return
+        if path.startswith("/static/"):
+            self._serve_static(path[len("/static/"):])
+            return
 
         if path == "/api/health":
             self._send_json(
@@ -593,8 +649,7 @@ class handler(BaseHTTPRequestHandler):
         self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Route not found: {path}")
 
     def do_POST(self) -> None:
-        parsed = urlsplit(self.path)
-        path = parsed.path.rstrip("/") or "/"
+        path, _ = self._resolve_request()
 
         if path == "/api/scan":
             self._send_json(
@@ -627,8 +682,7 @@ class handler(BaseHTTPRequestHandler):
         self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Route not found: {path}")
 
     def do_DELETE(self) -> None:
-        parsed = urlsplit(self.path)
-        path = parsed.path.rstrip("/") or "/"
+        path, _ = self._resolve_request()
         if path.startswith("/api/cameras"):
             self._send_json(
                 HTTPStatus.NOT_IMPLEMENTED,

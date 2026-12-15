@@ -2829,12 +2829,13 @@ class TestVercelCloudModeAndSSRF(unittest.TestCase):
         # 1. vercel.json routing & function config
         vercel_cfg = json.loads((CAM_DASHBOARD_DIR / "vercel.json").read_text(encoding="utf-8"))
         rewrites = {(r["source"], r["destination"]) for r in vercel_cfg.get("rewrites", [])}
-        self.assertIn(("/api/(.*)", "/api/index.py"), rewrites)
-        self.assertIn(("/static/(.*)", "/static/$1"), rewrites)
-        self.assertIn(("/", "/static/index.html"), rewrites)
+        self.assertIn(("/api/(.*)", "/api/index.py?__route=/api/$1"), rewrites)
+        self.assertIn(("/static/(.*)", "/api/index.py?__route=/static/$1"), rewrites)
+        self.assertIn(("/", "/api/index.py?__route=/"), rewrites)
         fn_cfg = vercel_cfg.get("functions", {}).get("api/index.py", {})
         self.assertGreaterEqual(fn_cfg.get("maxDuration", 0), 10)
         self.assertIn("public_cameras.py", str(fn_cfg.get("includeFiles", "")))
+        self.assertIn("static/**", str(fn_cfg.get("includeFiles", "")))
 
         # 2. requirements.txt has zero third-party packages
         req_lines = [

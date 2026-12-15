@@ -3,7 +3,7 @@
   "functions": {
     "api/index.py": {
       "maxDuration": 30,
-      "includeFiles": "public_cameras.py"
+      "includeFiles": "{public_cameras.py,static/**}"
     }
   },
   "headers": [
@@ -28,15 +28,15 @@
   "rewrites": [
     {
       "source": "/api/(.*)",
-      "destination": "/api/index.py"
+      "destination": "/api/index.py?__route=/api/$1"
     },
     {
       "source": "/static/(.*)",
-      "destination": "/static/$1"
+      "destination": "/api/index.py?__route=/static/$1"
     },
     {
       "source": "/",
-      "destination": "/static/index.html"
+      "destination": "/api/index.py?__route=/"
     }
   ]
 }
