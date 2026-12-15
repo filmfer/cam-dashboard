@@ -793,13 +793,13 @@
                 </button>
               </div>
               <div class="analytics-engine-info" id="analytics-engine-info">
-                Browser Motion/Shape tracker active — drop local /models/ort.min.js + /models/yolov8n.onnx for neural-network vehicle-type accuracy.
+                Browser YOLOv8n AI ready — neural-network detection for stopped &amp; moving vehicles (Car, Bus, Truck, Motorbike) and People.
               </div>
             </div>
 
             <div class="analytics-viewport" id="analytics-viewport">
               <img class="analytics-feed-media" id="analytics-feed-img" alt="Live camera feed for AI counting" hidden>
-              <video class="analytics-feed-media" id="analytics-feed-video" autoplay loop muted playsinline crossorigin="anonymous" hidden></video>
+              <video class="analytics-feed-media" id="analytics-feed-video" autoplay loop muted playsinline hidden></video>
               <canvas class="analytics-canvas" id="analytics-canvas" aria-label="Interactive counting line overlay"></canvas>
 
               <div class="analytics-feed-notice" id="analytics-feed-notice" hidden></div>
@@ -832,15 +832,27 @@
                 </label>
                 <label class="analytics-slider-wrap" for="analytics-confidence">
                   <span class="analytics-slider-label">Sensitivity / Confidence</span>
-                  <input type="range" id="analytics-confidence" min="0.15" max="0.85" step="0.05" value="0.35">
-                  <span class="analytics-slider-val mono" id="analytics-confidence-val">0.35</span>
+                  <input type="range" id="analytics-confidence" min="0.15" max="0.85" step="0.01" value="0.28">
+                  <span class="analytics-slider-val mono" id="analytics-confidence-val">0.28</span>
                 </label>
               </div>
             </div>
           </div>
 
-          <!-- Right Dashboard Column: KPI Pulse + 4-Window Matrix + 8-Type Breakdown + Recent Log -->
+          <!-- Right Dashboard Column: In Frame Now + KPI Pulse + 4-Window Matrix + 5-Type Breakdown + Recent Log -->
           <div class="analytics-stats-col">
+            <!-- Live "In Frame Now" Strip (Stopped + Moving Objects) -->
+            <section class="analytics-inframe-card" id="analytics-inframe-card" aria-label="Live objects currently in frame">
+              <div class="analytics-inframe-head">
+                <div class="analytics-inframe-title">
+                  <span class="inframe-live-dot" id="analytics-inframe-dot" aria-hidden="true"></span>
+                  <span>In Frame Now</span>
+                </div>
+                <span class="analytics-inframe-summary mono" id="analytics-inframe-summary">0 Vehicles &middot; 0 People</span>
+              </div>
+              <div class="analytics-inframe-chips" id="analytics-inframe-chips"></div>
+            </section>
+
             <div class="analytics-kpi-strip" aria-label="Live counter highlights">
               <div class="analytics-kpi">
                 <span class="analytics-kpi-label">1m Total</span>
@@ -918,7 +930,7 @@
               </div>
             </section>
 
-            <!-- 8-Type Breakdown Card -->
+            <!-- 5-Type Breakdown Card (Person + Car, Bus, Truck, Motorbike) -->
             <section class="analytics-card analytics-breakdown-card" aria-label="Vehicle and people type breakdown">
               <div class="analytics-card-head">
                 <h3>Type Breakdown</h3>
@@ -950,6 +962,7 @@
   <!-- Toast Notification Stack -->
   <div class="toast-container" id="toast-container" aria-live="polite" aria-atomic="false"></div>
 
+  <script src="/static/hls.min.js" defer></script>
   <script src="/static/app.js" defer></script>
   <script src="/static/traffic_counter.js" defer></script>
 </body>

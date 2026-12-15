@@ -3037,6 +3037,18 @@ select.form-control {
   color: #e9d5ff;
 }
 
+.analytics-engine-badge.is-loading {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.52);
+  color: #bae6fd;
+}
+
+.analytics-engine-badge.is-fallback {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.48);
+  color: #fde68a;
+}
+
 .analytics-fps-badge {
   display: inline-flex;
   align-items: center;
@@ -3311,6 +3323,95 @@ select.form-control {
   font-size: 11.5px;
   font-weight: 650;
   color: var(--text-primary);
+}
+
+/* Live "In Frame Now" Strip (Stopped + Moving Objects) */
+.analytics-inframe-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: var(--radius-md);
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.1), rgba(14, 165, 233, 0.08) 55%, #0c121d);
+  border: 1px solid rgba(56, 189, 248, 0.34);
+}
+
+.analytics-inframe-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.analytics-inframe-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #e2e8f0;
+}
+
+.inframe-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.inframe-live-dot.is-active {
+  background: #34d399;
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.8);
+  animation: pulse-live 1.8s ease-out infinite;
+}
+
+.analytics-inframe-summary {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.analytics-inframe-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.inframe-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 560;
+  transition: border-color 0.16s ease, background-color 0.16s ease, color 0.16s ease;
+}
+
+.inframe-chip.has-count {
+  background: rgba(22, 31, 46, 0.96);
+  border-color: rgba(148, 163, 184, 0.42);
+  color: #f8fafc;
+}
+
+.inframe-chip-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.inframe-chip-count {
+  font-weight: 750;
+  color: inherit;
 }
 
 /* Right Column KPI Strip & Dashboard Cards */

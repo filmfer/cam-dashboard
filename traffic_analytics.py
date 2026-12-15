@@ -2,9 +2,13 @@
 
 Core tracking, geometry, and motion-blob fallback run on Python 3 standard library.
 Optional neural-network inference auto-activates when packages and models exist:
-  1. YOLO ONNX (`onnxruntime` + `numpy` + `Pillow` + `models/*.onnx`)
+  1. YOLO ONNX (`onnxruntime` + `numpy` + `Pillow` + `public/models/*.onnx` or `models/*.onnx`)
   2. Ultralytics YOLO (`ultralytics` + `Pillow` + `models/*.pt|*.onnx`)
   3. Zero-dependency FFmpeg Motion-Blob Fallback (160x90 grayscale differencing)
+
+Canonical 5-class taxonomy:
+  - People:   person
+  - Vehicles: car, bus, truck, motorbike
 """
 
 from __future__ import annotations
@@ -20,12 +24,13 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from analytics_storage import (
     ALL_CLASSES,
     ALL_CLASSES_SET,
     PEOPLE_CLASSES,
+    VEHICLE_CLASSES_SET,
     AnalyticsStorage,
 )
 
@@ -52,6 +57,7 @@ except ImportError:
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_MODELS_DIR = BASE_DIR / "models"
+DEFAULT_PUBLIC_MODELS_DIR = BASE_DIR / "public" / "models"
 
 DEFAULT_LINE: dict[str, float] = {
     "x1": 0.15,
@@ -65,14 +71,14 @@ DEFAULT_ANALYTICS_CONFIG: dict[str, Any] = {
     "invert_direction": False,
     "count_people": True,
     "count_vehicles": True,
-    "confidence": 0.35,
-    "estimate_subtypes": True,
+    "confidence": 0.28,
+    "estimate_subtypes": False,
 }
 
-# Standard COCO 80-class indices relevant to traffic & people analytics
+# Standard COCO 80-class indices for the 5 canonical traffic & people classes
+# (bicycle class 1 is intentionally excluded)
 COCO_TRAFFIC_CLASS_MAP: dict[int, str] = {
     0: "person",
-    1: "bicycle",
     2: "car",
     3: "motorbike",
     5: "bus",
@@ -92,15 +98,16 @@ _DIRECT_LABEL_MAP: dict[str, str] = {
     "auto": "car",
     "automobile": "car",
     "vehicle": "car",
-    "suv": "suv",
-    "crossover": "suv",
-    "jeep": "suv",
-    "mpv": "suv",
-    "minivan": "suv",
-    "wagon": "suv",
-    "pickup": "pickup",
-    "pickup_truck": "pickup",
-    "ute": "pickup",
+    "suv": "car",
+    "crossover": "car",
+    "jeep": "car",
+    "mpv": "car",
+    "minivan": "car",
+    "wagon": "car",
+    "van": "car",
+    "pickup": "car",
+    "pickup_truck": "car",
+    "ute": "car",
     "truck": "truck",
     "lorry": "truck",
     "semi": "truck",
@@ -114,14 +121,11 @@ _DIRECT_LABEL_MAP: dict[str, str] = {
     "motorcycle": "motorbike",
     "scooter": "motorbike",
     "moped": "motorbike",
-    "bicycle": "bicycle",
-    "bike": "bicycle",
-    "cyclist": "bicycle",
 }
 
 
 # ---------------------------------------------------------------------------
-# Configuration validation & vehicle subtype refinement
+# Configuration validation & canonical class normalization
 # ---------------------------------------------------------------------------
 
 def _clamp01(value: float) -> float:
@@ -189,60 +193,51 @@ def normalize_analytics_config(
 
 def refine_vehicle_class(
     label: str,
-    bbox: tuple[float, float, float, float] | list[float],
+    bbox: tuple[float, float, float, float] | list[float] | None = None,
     *,
-    estimate_subtypes: bool = True,
+    estimate_subtypes: bool = False,
 ) -> str:
-    """Normalize raw model labels to the 8 canonical traffic/people classes.
+    """Normalize raw model labels to the 5 canonical traffic/people classes.
 
-    Preserves native specialized labels (`suv`, `pickup`, `truck`, `bus`, etc.)
-    directly. When a standard COCO detector outputs `car` and `estimate_subtypes`
-    is True, applies a transparent aspect-ratio/area heuristic to distinguish
-    `suv` (tall boxy medium-large) and `pickup` (elongated tall-bed) from `car`.
-    Returns empty string `""` for unrelated/non-traffic labels.
+    Canonical classes: `person`, `car`, `bus`, `truck`, `motorbike`.
+    Synonyms such as `suv`, `pickup`, and `van` normalize cleanly to `car`;
+    `motorcycle`, `scooter`, and `moped` normalize to `motorbike`.
+    Unrelated labels (including `bicycle`) return empty string `""`.
+    The `bbox` and `estimate_subtypes` arguments are retained for backwards
+    signature compatibility.
     """
+    _ = (bbox, estimate_subtypes)
     raw_key = str(label or "").strip().lower().replace("-", "_").replace(" ", "_")
     canonical = _DIRECT_LABEL_MAP.get(raw_key, "")
-    if not canonical:
-        return ""
+    return canonical if canonical in ALL_CLASSES_SET else ""
 
-    # Preserve native labels directly (including specialized vehicle-type models).
-    if canonical != "car" or not estimate_subtypes:
-        return canonical
 
-    try:
-        x1, y1, x2, y2 = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
-    except (TypeError, ValueError, IndexError):
-        return "car"
-
-    w = abs(x2 - x1)
-    h = abs(y2 - y1)
-    if w <= 1e-6 or h <= 1e-6:
-        return "car"
-
-    aspect = w / h
-    is_normalized = max(abs(x1), abs(y1), abs(x2), abs(y2)) <= 1.5
-    area = w * h
-
-    if is_normalized:
-        # Tall/boxy medium-large vehicle -> SUV
-        if 0.75 <= aspect <= 1.48 and area >= 0.015:
-            return "suv"
-        # Elongated tall-bed profile -> Pickup
-        if aspect >= 2.05 and area >= 0.018 and h >= 0.07:
-            return "pickup"
-    else:
-        # Pixel-space fallback heuristic
-        if 0.75 <= aspect <= 1.48 and h >= 60.0 and area >= 3600.0:
-            return "suv"
-        if aspect >= 2.05 and w >= 140.0 and h >= 55.0:
-            return "pickup"
-
-    return "car"
+def summarize_in_frame(active_tracks: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """Build a live in-frame count summary (stopped + moving detections)."""
+    by_type: dict[str, int] = {cls_name: 0 for cls_name in ALL_CLASSES}
+    people = 0
+    vehicles = 0
+    for tr in active_tracks or ():
+        if not isinstance(tr, dict):
+            continue
+        cls_name = str(tr.get("obj_class") or "")
+        if cls_name not in by_type:
+            continue
+        by_type[cls_name] += 1
+        if cls_name in PEOPLE_CLASSES:
+            people += 1
+        else:
+            vehicles += 1
+    return {
+        "total": people + vehicles,
+        "vehicles": vehicles,
+        "people": people,
+        "by_type": by_type,
+    }
 
 
 # ---------------------------------------------------------------------------
-# LineCrossingTracker: IoU + centroid tracking & exact segment crossing
+# LineCrossingTracker: velocity-predicted IoU + centroid tracking & crossing
 # ---------------------------------------------------------------------------
 
 def _bbox_iou(
@@ -333,6 +328,9 @@ class _Track:
     cy: float
     last_nonzero_pos: tuple[float, float]
     last_side: int
+    vx: float = 0.0
+    vy: float = 0.0
+    age: int = 1
     missed: int = 0
     crossed: bool = False
     crossed_direction: str | None = None
@@ -345,12 +343,14 @@ class _Track:
             "bbox": [round(v, 4) for v in self.bbox],
             "cx": round(self.cx, 4),
             "cy": round(self.cy, 4),
+            "vx": round(self.vx, 4),
+            "vy": round(self.vy, 4),
             "crossed": self.crossed,
         }
 
 
 class LineCrossingTracker:
-    """Multi-object IoU + centroid tracker with exact single-count virtual line crossing."""
+    """Multi-object velocity-predicted IoU + centroid tracker with single-count crossing."""
 
     def __init__(
         self,
@@ -359,9 +359,9 @@ class LineCrossingTracker:
         count_people: bool = True,
         count_vehicles: bool = True,
         max_missed: int = 12,
-        iou_threshold: float = 0.2,
-        max_centroid_dist: float = 0.28,
-        estimate_subtypes: bool = True,
+        iou_threshold: float = 0.15,
+        max_centroid_dist: float = 0.24,
+        estimate_subtypes: bool = False,
     ) -> None:
         self.line: dict[str, float] = normalize_line(line) if line is not None else dict(DEFAULT_LINE)
         self.invert_direction: bool = bool(invert_direction)
@@ -416,12 +416,16 @@ class LineCrossingTracker:
         return self.count_vehicles
 
     def get_active_tracks(self) -> list[dict[str, Any]]:
-        """Return currently active tracks formatted for API/UI rendering."""
+        """Return currently visible tracks (stopped and moving) for API/UI rendering."""
         return [
             tr.to_public_dict()
             for tr in self._tracks.values()
             if tr.missed == 0
         ]
+
+    def get_in_frame_summary(self) -> dict[str, Any]:
+        """Return live in-frame counts broken down by vehicles, people, and class."""
+        return summarize_in_frame(self.get_active_tracks())
 
     @property
     def active_tracks(self) -> list[dict[str, Any]]:
@@ -472,21 +476,38 @@ class LineCrossingTracker:
         lx1, ly1 = self.line["x1"], self.line["y1"]
         lx2, ly2 = self.line["x2"], self.line["y2"]
 
-        # Greedy bipartite matching using IoU + normalized centroid proximity
+        # Greedy bipartite matching using velocity-predicted IoU + centroid proximity
         track_ids = list(self._tracks.keys())
         candidates: list[tuple[float, int, int]] = []
         for tid in track_ids:
             tr = self._tracks[tid]
             tr_is_person = tr.obj_class in PEOPLE_CLASSES
+            pred_steps = min(tr.missed + 1, 3)
+            dx_pred = tr.vx * pred_steps
+            dy_pred = tr.vy * pred_steps
+            pred_cx = tr.cx + dx_pred
+            pred_cy = tr.cy + dy_pred
+            pred_bbox = (
+                tr.bbox[0] + dx_pred,
+                tr.bbox[1] + dy_pred,
+                tr.bbox[2] + dx_pred,
+                tr.bbox[3] + dy_pred,
+            )
             for d_idx, (d_cls, _d_conf, d_bbox, d_cx, d_cy) in enumerate(parsed_dets):
                 same_group = (d_cls in PEOPLE_CLASSES) == tr_is_person
                 if not same_group:
                     continue
-                iou = _bbox_iou(tr.bbox, d_bbox)
-                dist = math.hypot(d_cx - tr.cx, d_cy - tr.cy)
-                if iou < self.iou_threshold and dist > self.max_centroid_dist:
+                raw_iou = _bbox_iou(tr.bbox, d_bbox)
+                pred_iou = _bbox_iou(pred_bbox, d_bbox)
+                iou = max(raw_iou, pred_iou)
+
+                pred_dist = math.hypot(d_cx - pred_cx, d_cy - pred_cy)
+                raw_dist = math.hypot(d_cx - tr.cx, d_cy - tr.cy)
+                eff_dist = min(pred_dist, raw_dist)
+
+                if iou < self.iou_threshold and eff_dist > self.max_centroid_dist:
                     continue
-                score = (iou * 2.0) + max(0.0, 1.0 - (dist / self.max_centroid_dist))
+                score = (iou * 2.0) + max(0.0, 1.0 - (eff_dist / self.max_centroid_dist))
                 if d_cls == tr.obj_class:
                     score += 0.15
                 candidates.append((score, tid, d_idx))
@@ -538,21 +559,35 @@ class LineCrossingTracker:
                     }
                 )
 
+            # Update exponentially smoothed velocity per frame step
+            steps = max(1, tr.missed + 1)
+            inst_vx = max(-0.35, min(0.35, (d_cx - tr.cx) / steps))
+            inst_vy = max(-0.35, min(0.35, (d_cy - tr.cy) / steps))
+            if tr.age <= 1:
+                tr.vx = inst_vx
+                tr.vy = inst_vy
+            else:
+                tr.vx = tr.vx * 0.4 + inst_vx * 0.6
+                tr.vy = tr.vy * 0.4 + inst_vy * 0.6
+
             tr.obj_class = d_cls
             tr.confidence = d_conf
             tr.bbox = d_bbox
             tr.cx = d_cx
             tr.cy = d_cy
+            tr.age += 1
             tr.missed = 0
             if curr_side != 0:
                 tr.last_side = curr_side
                 tr.last_nonzero_pos = (d_cx, d_cy)
 
-        # Age and retire unmatched tracks
+        # Age and retire unmatched tracks (gently damp velocity so stopped/occluded tracks stay anchored)
         for tid in track_ids:
             if tid not in matched_tracks:
                 tr = self._tracks[tid]
                 tr.missed += 1
+                tr.vx *= 0.85
+                tr.vy *= 0.85
                 if tr.missed > self.max_missed:
                     del self._tracks[tid]
 
@@ -572,6 +607,9 @@ class LineCrossingTracker:
                 cy=d_cy,
                 last_nonzero_pos=(d_cx, d_cy),
                 last_side=side,
+                vx=0.0,
+                vy=0.0,
+                age=1,
                 missed=0,
                 crossed=False,
             )
@@ -583,24 +621,75 @@ class LineCrossingTracker:
 # Pluggable Object Detectors (ONNX YOLO -> Ultralytics -> FFmpeg Motion Fallback)
 # ---------------------------------------------------------------------------
 
-def _discover_model_files(models_dir: Path) -> tuple[list[Path], list[Path]]:
-    """Return `(onnx_files, pt_files)` inside `models_dir` ordered by preference."""
-    if not models_dir.is_dir():
-        return [], []
+def _resolve_model_search_dirs(
+    models_dir: Path | Iterable[Path] | None = None,
+) -> list[Path]:
+    """Return ordered, deduplicated model search directories (`public/models` + `models`)."""
+    raw_dirs: list[Path] = []
+    if models_dir is None:
+        raw_dirs.extend([DEFAULT_PUBLIC_MODELS_DIR, DEFAULT_MODELS_DIR])
+    elif isinstance(models_dir, (str, Path)):
+        primary = Path(models_dir).resolve()
+        # Check sibling public/models alongside models/ (works in both repo root and temp dirs)
+        if primary.name == "models" and primary.parent.name == "public":
+            raw_dirs.append(primary)
+            raw_dirs.append((primary.parent.parent / "models").resolve())
+        elif primary.name == "models":
+            raw_dirs.append((primary.parent / "public" / "models").resolve())
+            raw_dirs.append(primary)
+        else:
+            raw_dirs.append(primary)
+    else:
+        for item in models_dir:
+            raw_dirs.append(Path(item).resolve())
+
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for d in raw_dirs:
+        if d not in seen:
+            seen.add(d)
+            unique.append(d)
+    return unique
+
+
+def _discover_model_files(
+    models_dir: Path | Iterable[Path] | None,
+) -> tuple[list[Path], list[Path]]:
+    """Return `(onnx_files, pt_files)` across `public/models/` and `models/` ordered by preference."""
     preferred = ("vehicle_types.onnx", "yolov8n.onnx", "yolo11n.onnx", "yolov8s.onnx")
-    onnx_files = sorted(p for p in models_dir.iterdir() if p.is_file() and p.suffix.lower() == ".onnx")
+    onnx_files: list[Path] = []
+    pt_files: list[Path] = []
+    seen_paths: set[Path] = set()
+
+    for mdir in _resolve_model_search_dirs(models_dir):
+        if not mdir.is_dir():
+            continue
+        for p in sorted(mdir.iterdir(), key=lambda x: x.name.lower()):
+            if not p.is_file():
+                continue
+            rp = p.resolve()
+            if rp in seen_paths:
+                continue
+            suf = p.suffix.lower()
+            if suf == ".onnx":
+                seen_paths.add(rp)
+                onnx_files.append(p)
+            elif suf == ".pt":
+                seen_paths.add(rp)
+                pt_files.append(p)
+
     onnx_files.sort(
         key=lambda p: (
             preferred.index(p.name.lower()) if p.name.lower() in preferred else len(preferred),
             p.name.lower(),
         )
     )
-    pt_files = sorted(p for p in models_dir.iterdir() if p.is_file() and p.suffix.lower() == ".pt")
+    pt_files.sort(key=lambda p: p.name.lower())
     return onnx_files, pt_files
 
 
 def _load_class_names_for_model(model_path: Path) -> dict[int, str]:
-    """Load optional custom class-name JSON sidecar or fall back to COCO traffic map."""
+    """Load optional custom class-name JSON sidecar or fall back to COCO 5-class map."""
     candidates = (
         model_path.with_suffix(".json"),
         model_path.parent / "classes.json",
@@ -615,16 +704,22 @@ def _load_class_names_for_model(model_path: Path) -> dict[int, str]:
         mapping: dict[int, str] = {}
         if isinstance(raw, list):
             for idx, name in enumerate(raw):
-                mapping[idx] = str(name)
+                canon = refine_vehicle_class(str(name))
+                if canon:
+                    mapping[idx] = canon
         elif isinstance(raw, dict):
             names_field = raw.get("names") if isinstance(raw.get("names"), (dict, list)) else raw
             if isinstance(names_field, list):
                 for idx, name in enumerate(names_field):
-                    mapping[idx] = str(name)
+                    canon = refine_vehicle_class(str(name))
+                    if canon:
+                        mapping[idx] = canon
             elif isinstance(names_field, dict):
                 for k, v in names_field.items():
                     try:
-                        mapping[int(k)] = str(v)
+                        canon = refine_vehicle_class(str(v))
+                        if canon:
+                            mapping[int(k)] = canon
                     except (TypeError, ValueError):
                         continue
         if mapping:
@@ -635,22 +730,86 @@ def _load_class_names_for_model(model_path: Path) -> dict[int, str]:
 def _nms_detections(
     dets: list[dict[str, Any]],
     iou_threshold: float = 0.45,
+    cross_vehicle_iou: float = 0.72,
 ) -> list[dict[str, Any]]:
-    """Class-agnostic/per-class greedy NMS on normalized detections."""
+    """Class-aware greedy NMS with high-IoU cross-vehicle duplicate suppression."""
     if len(dets) <= 1:
         return dets
     ordered = sorted(dets, key=lambda d: float(d.get("confidence", 0.0)), reverse=True)
     kept: list[dict[str, Any]] = []
     for cand in ordered:
         cbox = tuple(cand["bbox"])
+        c_cls = str(cand.get("obj_class") or "")
+        c_is_veh = c_cls in VEHICLE_CLASSES_SET
         suppressed = False
         for prev in kept:
-            if prev["obj_class"] == cand["obj_class"] and _bbox_iou(cbox, tuple(prev["bbox"])) > iou_threshold:
+            p_cls = str(prev.get("obj_class") or "")
+            iou = _bbox_iou(cbox, tuple(prev["bbox"]))
+            if p_cls == c_cls and iou > iou_threshold:
+                suppressed = True
+                break
+            if c_is_veh and p_cls in VEHICLE_CLASSES_SET and iou > cross_vehicle_iou:
                 suppressed = True
                 break
         if not suppressed:
             kept.append(cand)
     return kept
+
+
+def _parse_onnx_dim(val: Any, default: int = 640) -> int:
+    """Parse a positive integer dimension from an ONNX tensor shape entry."""
+    if isinstance(val, bool) or val is None:
+        return default
+    if isinstance(val, int):
+        return val if val > 0 else default
+    try:
+        iv = int(val)
+        return iv if iv > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def compute_letterbox(
+    orig_w: int,
+    orig_h: int,
+    target_w: int,
+    target_h: int,
+) -> tuple[float, int, int, int, int]:
+    """Compute aspect-preserving letterbox parameters `(scale, new_w, new_h, pad_x, pad_y)`."""
+    if orig_w <= 0 or orig_h <= 0 or target_w <= 0 or target_h <= 0:
+        raise ValueError("Image and target dimensions must be positive integers.")
+    scale = min(target_w / float(orig_w), target_h / float(orig_h))
+    new_w = max(1, int(round(orig_w * scale)))
+    new_h = max(1, int(round(orig_h * scale)))
+    pad_x = (target_w - new_w) // 2
+    pad_y = (target_h - new_h) // 2
+    return scale, new_w, new_h, pad_x, pad_y
+
+
+def unletterbox_xywh_to_norm_xyxy(
+    cx: float,
+    cy: float,
+    bw: float,
+    bh: float,
+    orig_w: int,
+    orig_h: int,
+    scale: float,
+    pad_x: int,
+    pad_y: int,
+) -> tuple[float, float, float, float]:
+    """Convert letterboxed pixel `(cx, cy, bw, bh)` back to normalized `[0..1]` `(x1, y1, x2, y2)`."""
+    denom_w = max(1e-6, float(orig_w) * float(scale))
+    denom_h = max(1e-6, float(orig_h) * float(scale))
+    x1 = ((float(cx) - float(bw) * 0.5) - float(pad_x)) / denom_w
+    y1 = ((float(cy) - float(bh) * 0.5) - float(pad_y)) / denom_h
+    x2 = ((float(cx) + float(bw) * 0.5) - float(pad_x)) / denom_w
+    y2 = ((float(cy) + float(bh) * 0.5) - float(pad_y)) / denom_h
+    x1, y1, x2, y2 = _clamp01(x1), _clamp01(y1), _clamp01(x2), _clamp01(y2)
+    if x2 < x1:
+        x1, x2 = x2, x1
+    if y2 < y1:
+        y1, y2 = y2, y1
+    return x1, y1, x2, y2
 
 
 class YoloOnnxDetector:
@@ -663,36 +822,46 @@ class YoloOnnxDetector:
             raise RuntimeError("onnxruntime, numpy, and Pillow are required for YoloOnnxDetector.")
         self.model_path = Path(model_path)
         self.class_names = _load_class_names_for_model(self.model_path)
-        self._session = _ort.InferenceSession(
-            str(self.model_path),
-            providers=["CPUExecutionProvider"],
-        )
+        sess_opts = None
+        try:
+            sess_opts = _ort.SessionOptions()
+            sess_opts.log_severity_level = 3
+        except Exception:
+            sess_opts = None
+        if sess_opts is not None:
+            self._session = _ort.InferenceSession(
+                str(self.model_path),
+                sess_options=sess_opts,
+                providers=["CPUExecutionProvider"],
+            )
+        else:
+            self._session = _ort.InferenceSession(
+                str(self.model_path),
+                providers=["CPUExecutionProvider"],
+            )
         inp = self._session.get_inputs()[0]
         self._input_name = inp.name
-        shape = inp.shape
-        self.input_h = int(shape[2]) if len(shape) >= 4 and isinstance(shape[2], int) and shape[2] > 0 else 640
-        self.input_w = int(shape[3]) if len(shape) >= 4 and isinstance(shape[3], int) and shape[3] > 0 else 640
+        shape = inp.shape or ()
+        self.input_h = _parse_onnx_dim(shape[2], 640) if len(shape) >= 4 else 640
+        self.input_w = _parse_onnx_dim(shape[3], 640) if len(shape) >= 4 else 640
 
-    def detect(self, jpeg_bytes: bytes, confidence: float = 0.35) -> list[dict[str, Any]]:
+    def detect(self, jpeg_bytes: bytes, confidence: float = 0.28) -> list[dict[str, Any]]:
         assert _np is not None and _PILImage is not None
         img = _PILImage.open(io.BytesIO(jpeg_bytes)).convert("RGB")
         orig_w, orig_h = img.size
         if orig_w <= 0 or orig_h <= 0:
             return []
 
-        # Letterbox resize preserving aspect ratio
-        scale = min(self.input_w / orig_w, self.input_h / orig_h)
-        new_w = max(1, int(round(orig_w * scale)))
-        new_h = max(1, int(round(orig_h * scale)))
-        pad_x = (self.input_w - new_w) // 2
-        pad_y = (self.input_h - new_h) // 2
-
+        # Aspect-preserving letterbox resize padded with gray (114, 114, 114)
+        scale, new_w, new_h, pad_x, pad_y = compute_letterbox(
+            orig_w, orig_h, self.input_w, self.input_h
+        )
         resized = img.resize((new_w, new_h), _PILImage.Resampling.BILINEAR)
         canvas = _PILImage.new("RGB", (self.input_w, self.input_h), (114, 114, 114))
         canvas.paste(resized, (pad_x, pad_y))
 
-        arr = _np.asarray(canvas, dtype=_np.float32) / 255.0
-        tensor = _np.transpose(arr, (2, 0, 1))[None, ...]
+        arr = _np.asarray(canvas, dtype=_np.float32) * (1.0 / 255.0)
+        tensor = _np.ascontiguousarray(_np.transpose(arr, (2, 0, 1))[None, ...], dtype=_np.float32)
 
         outputs = self._session.run(None, {self._input_name: tensor})
         if not outputs:
@@ -703,7 +872,7 @@ class YoloOnnxDetector:
         if raw.ndim != 2:
             return []
 
-        # Standard YOLOv8/YOLO11 shape is (4 + num_classes, num_anchors), e.g. (84, 8400)
+        # Standard YOLOv8/YOLO11 shape is (4 + num_classes, num_anchors), e.g. (84, 6300) or (84, 8400)
         if raw.shape[0] < raw.shape[1]:
             preds = raw.T  # -> (num_anchors, 4 + num_classes)
         else:
@@ -712,7 +881,9 @@ class YoloOnnxDetector:
         if preds.shape[1] < 5:
             return []
 
-        boxes = preds[:, :4]
+        all_boxes = preds[:, :4]
+        coords_normalized = bool(all_boxes.size > 0 and float(_np.max(all_boxes)) <= 1.5)
+
         scores_mat = preds[:, 4:]
         class_ids = _np.argmax(scores_mat, axis=1)
         confs = scores_mat[_np.arange(scores_mat.shape[0]), class_ids]
@@ -721,7 +892,7 @@ class YoloOnnxDetector:
         if not _np.any(keep_mask):
             return []
 
-        boxes = boxes[keep_mask]
+        boxes = all_boxes[keep_mask]
         class_ids = class_ids[keep_mask]
         confs = confs[keep_mask]
 
@@ -731,24 +902,30 @@ class YoloOnnxDetector:
             raw_label = self.class_names.get(cid, "")
             if not raw_label:
                 continue
+            canon_label = refine_vehicle_class(raw_label)
+            if not canon_label:
+                continue
             cx, cy, bw, bh = boxes[idx]
-            # Un-letterbox back to normalized 0..1 image coordinates
-            x1 = ((float(cx) - float(bw) * 0.5) - pad_x) / (orig_w * scale)
-            y1 = ((float(cy) - float(bh) * 0.5) - pad_y) / (orig_h * scale)
-            x2 = ((float(cx) + float(bw) * 0.5) - pad_x) / (orig_w * scale)
-            y2 = ((float(cy) + float(bh) * 0.5) - pad_y) / (orig_h * scale)
-            x1, y1, x2, y2 = _clamp01(x1), _clamp01(y1), _clamp01(x2), _clamp01(y2)
-            if (x2 - x1) <= 0.005 or (y2 - y1) <= 0.005:
+            cx_f, cy_f, bw_f, bh_f = float(cx), float(cy), float(bw), float(bh)
+            if coords_normalized:
+                cx_f *= self.input_w
+                bw_f *= self.input_w
+                cy_f *= self.input_h
+                bh_f *= self.input_h
+            x1, y1, x2, y2 = unletterbox_xywh_to_norm_xyxy(
+                cx_f, cy_f, bw_f, bh_f, orig_w, orig_h, scale, pad_x, pad_y
+            )
+            if (x2 - x1) <= 0.004 or (y2 - y1) <= 0.004:
                 continue
             dets.append(
                 {
-                    "obj_class": raw_label,
+                    "obj_class": canon_label,
                     "confidence": float(confs[idx]),
                     "bbox": [x1, y1, x2, y2],
                 }
             )
 
-        return _nms_detections(dets, iou_threshold=0.45)
+        return _nms_detections(dets, iou_threshold=0.45, cross_vehicle_iou=0.72)
 
 
 class UltralyticsYoloDetector:
@@ -762,7 +939,7 @@ class UltralyticsYoloDetector:
         self.model_path = Path(model_path)
         self._model = _UltralyticsYOLO(str(self.model_path))
 
-    def detect(self, jpeg_bytes: bytes, confidence: float = 0.35) -> list[dict[str, Any]]:
+    def detect(self, jpeg_bytes: bytes, confidence: float = 0.28) -> list[dict[str, Any]]:
         assert _PILImage is not None
         img = _PILImage.open(io.BytesIO(jpeg_bytes)).convert("RGB")
         orig_w, orig_h = img.size
@@ -782,16 +959,17 @@ class UltralyticsYoloDetector:
                 continue
             for coords, cid, conf in zip(xyxyn.tolist(), cls_arr.tolist(), conf_arr.tolist()):
                 raw_label = names.get(int(cid), "") if isinstance(names, dict) else ""
-                if not raw_label:
+                canon_label = refine_vehicle_class(str(raw_label))
+                if not canon_label:
                     continue
                 dets.append(
                     {
-                        "obj_class": str(raw_label),
+                        "obj_class": canon_label,
                         "confidence": float(conf),
                         "bbox": [_clamp01(c) for c in coords[:4]],
                     }
                 )
-        return dets
+        return _nms_detections(dets, iou_threshold=0.45, cross_vehicle_iou=0.72)
 
 
 def decode_jpeg_to_gray_grid(
@@ -862,25 +1040,20 @@ def _classify_motion_blob(
     norm_h: float,
     norm_area: float,
 ) -> str:
-    """Heuristically map a moving blob's geometry to one of the 8 canonical classes."""
+    """Heuristically map a moving blob's geometry to one of the 5 canonical classes."""
     aspect = norm_w / max(1e-6, norm_h)
 
     # Tall upright narrow silhouette -> person
     if aspect < 0.72 and norm_area < 0.09:
         return "person"
-    # Small slim two-wheeler proportions
+    # Small slim two-wheeler proportions -> motorbike
     if norm_area < 0.012:
-        return "bicycle" if aspect < 1.15 else "motorbike"
+        return "motorbike"
     # Very large elongated vehicle -> bus or truck
     if norm_area >= 0.085:
         return "bus" if aspect >= 1.85 else "truck"
-    if norm_area >= 0.052:
-        return "truck" if aspect >= 1.55 else "suv"
-    # Medium vehicles: sedan / SUV / pickup
-    if 0.75 <= aspect <= 1.48 and norm_area >= 0.018:
-        return "suv"
-    if aspect >= 2.05 and norm_area >= 0.020:
-        return "pickup"
+    if norm_area >= 0.052 and aspect >= 1.55:
+        return "truck"
     return "car"
 
 
@@ -937,7 +1110,7 @@ class MotionFallbackDetector:
     def detect_from_gray(
         self,
         gray_bytes: bytes,
-        confidence: float = 0.35,
+        confidence: float = 0.28,
     ) -> list[dict[str, Any]]:
         """Run frame differencing + BFS connected components on a grayscale frame."""
         if len(gray_bytes) < self.src_width * self.src_height:
@@ -1053,7 +1226,7 @@ class MotionFallbackDetector:
 
         return dets
 
-    def detect(self, jpeg_bytes: bytes, confidence: float = 0.35) -> list[dict[str, Any]]:
+    def detect(self, jpeg_bytes: bytes, confidence: float = 0.28) -> list[dict[str, Any]]:
         gray = decode_jpeg_to_gray_grid(
             jpeg_bytes,
             width=self.src_width,
@@ -1161,11 +1334,13 @@ class _CameraAnalyticsWorker:
 
     def snapshot_state(self) -> dict[str, Any]:
         with self._lock:
+            tracks_copy = copy.deepcopy(self._active_tracks)
             return {
                 "running": self.is_running(),
                 "engine": self.engine_name,
                 "config": copy.deepcopy(self._config),
-                "active_tracks": copy.deepcopy(self._active_tracks),
+                "active_tracks": tracks_copy,
+                "in_frame": summarize_in_frame(tracks_copy),
                 "fps": round(self._fps, 2),
                 "last_error": self._last_error,
             }
@@ -1219,7 +1394,7 @@ class _CameraAnalyticsWorker:
                     now_m = time.monotonic()
 
             with self._lock:
-                conf_thresh = float(self._config.get("confidence", 0.35))
+                conf_thresh = float(self._config.get("confidence", DEFAULT_ANALYTICS_CONFIG["confidence"]))
 
             try:
                 dets = self._detector_fn(frame, conf_thresh)
@@ -1456,7 +1631,7 @@ class AnalyticsManager:
         cam_id: str,
         now: float | None = None,
     ) -> dict[str, Any]:
-        """Return live worker status, config, active tracks, FPS, and 1m/15m/30m/1h windows."""
+        """Return live worker status, config, active tracks, in-frame counts, FPS, and rolling windows."""
         with self._lock:
             worker = self._workers.get(cam_id)
             if worker is not None:
@@ -1470,11 +1645,13 @@ class AnalyticsManager:
                     "engine": default_engine,
                     "config": cfg,
                     "active_tracks": [],
+                    "in_frame": summarize_in_frame([]),
                     "fps": 0.0,
                     "last_error": None,
                 }
 
         windows = self.storage.get_window_stats(cam_id, now=now)
+        in_frame = state.get("in_frame") or summarize_in_frame(state["active_tracks"])
         return {
             "camera_id": cam_id,
             "running": bool(state["running"]),
@@ -1482,6 +1659,7 @@ class AnalyticsManager:
             "config": state["config"],
             "windows": windows,
             "active_tracks": state["active_tracks"],
+            "in_frame": in_frame,
             "fps": float(state["fps"]),
             "last_error": state["last_error"],
         }

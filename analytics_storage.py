@@ -25,16 +25,19 @@ DEFAULT_ANALYTICS_DB_FILE = BASE_DIR / "data" / "analytics.db"
 ALL_CLASSES: tuple[str, ...] = (
     "person",
     "car",
-    "suv",
-    "pickup",
-    "truck",
     "bus",
+    "truck",
     "motorbike",
-    "bicycle",
 )
 ALL_CLASSES_SET: frozenset[str] = frozenset(ALL_CLASSES)
 PEOPLE_CLASSES: frozenset[str] = frozenset({"person"})
-VEHICLE_CLASSES: frozenset[str] = frozenset(c for c in ALL_CLASSES if c != "person")
+VEHICLE_CLASSES: tuple[str, ...] = (
+    "car",
+    "bus",
+    "truck",
+    "motorbike",
+)
+VEHICLE_CLASSES_SET: frozenset[str] = frozenset(VEHICLE_CLASSES)
 VALID_DIRECTIONS: frozenset[str] = frozenset({"in", "out"})
 
 ROLLING_WINDOWS: tuple[tuple[str, int], ...] = (
@@ -48,28 +51,43 @@ _CLASS_SYNONYMS: dict[str, str] = {
     "person": "person",
     "pedestrian": "person",
     "human": "person",
+    "people": "person",
+    "walker": "person",
     "car": "car",
     "sedan": "car",
     "hatchback": "car",
     "coupe": "car",
-    "suv": "suv",
-    "crossover": "suv",
-    "pickup": "pickup",
-    "pickup_truck": "pickup",
-    "truck": "truck",
-    "lorry": "truck",
+    "auto": "car",
+    "automobile": "car",
+    "vehicle": "car",
+    "suv": "car",
+    "crossover": "car",
+    "jeep": "car",
+    "mpv": "car",
+    "minivan": "car",
+    "wagon": "car",
+    "van": "car",
+    "pickup": "car",
+    "pickup_truck": "car",
+    "ute": "car",
     "bus": "bus",
     "coach": "bus",
+    "minibus": "bus",
+    "shuttle": "bus",
+    "truck": "truck",
+    "lorry": "truck",
+    "semi": "truck",
+    "heavy_truck": "truck",
+    "delivery_truck": "truck",
     "motorbike": "motorbike",
     "motorcycle": "motorbike",
     "scooter": "motorbike",
-    "bicycle": "bicycle",
-    "bike": "bicycle",
+    "moped": "motorbike",
 }
 
 
 def normalize_obj_class(obj_class: str) -> str:
-    """Normalize an object class into one of the 8 canonical classes."""
+    """Normalize an object class into one of the 5 canonical classes."""
     key = str(obj_class or "").strip().lower().replace("-", "_").replace(" ", "_")
     canonical = _CLASS_SYNONYMS.get(key)
     if canonical is None or canonical not in ALL_CLASSES_SET:
@@ -80,7 +98,7 @@ def normalize_obj_class(obj_class: str) -> str:
 
 
 def category_group_for_class(obj_class: str) -> str:
-    """Return 'people' for person, 'vehicles' for all 7 vehicle classes."""
+    """Return 'people' for person, 'vehicles' for all 4 vehicle classes."""
     canonical = normalize_obj_class(obj_class)
     return "people" if canonical in PEOPLE_CLASSES else "vehicles"
 
@@ -264,11 +282,15 @@ class AnalyticsStorage:
 
         cutoffs = [(label, now_ts - float(sec)) for label, sec in ROLLING_WINDOWS]
 
-        for row_ts, direction, obj_class, category_group in rows:
+        for row_ts, direction, raw_obj_class, category_group in rows:
             if direction not in VALID_DIRECTIONS:
                 continue
+            obj_class = raw_obj_class
             if obj_class not in ALL_CLASSES_SET:
-                continue
+                key = str(raw_obj_class or "").strip().lower().replace("-", "_").replace(" ", "_")
+                obj_class = _CLASS_SYNONYMS.get(key)
+                if obj_class not in ALL_CLASSES_SET:
+                    continue
             group = "people" if (category_group == "people" or obj_class in PEOPLE_CLASSES) else "vehicles"
 
             for label, cutoff in cutoffs:

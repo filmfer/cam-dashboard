@@ -14,32 +14,28 @@
   const ALL_CLASSES = [
     "person",
     "car",
-    "suv",
-    "pickup",
-    "truck",
     "bus",
-    "motorbike",
-    "bicycle"
+    "truck",
+    "motorbike"
   ];
 
   const CLASS_META = {
     person: { label: "Person", group: "people", color: "#f472b6" },
     car: { label: "Car", group: "vehicles", color: "#38bdf8" },
-    suv: { label: "SUV", group: "vehicles", color: "#818cf8" },
-    pickup: { label: "Pickup", group: "vehicles", color: "#fb923c" },
-    truck: { label: "Truck", group: "vehicles", color: "#f59e0b" },
     bus: { label: "Bus", group: "vehicles", color: "#a855f7" },
-    motorbike: { label: "Motorbike", group: "vehicles", color: "#2dd4bf" },
-    bicycle: { label: "Bicycle", group: "vehicles", color: "#4ade80" }
+    truck: { label: "Truck", group: "vehicles", color: "#f59e0b" },
+    motorbike: { label: "Motorbike", group: "vehicles", color: "#2dd4bf" }
   };
+
+  const IN_FRAME_CHIP_ORDER = ["car", "bus", "truck", "motorbike", "person"];
 
   const DEFAULT_CONFIG = {
     line: { x1: 0.15, y1: 0.55, x2: 0.85, y2: 0.55 },
     invert_direction: false,
     count_people: true,
     count_vehicles: true,
-    confidence: 0.35,
-    estimate_subtypes: true
+    confidence: 0.28,
+    estimate_subtypes: false
   };
 
   const CLOUD_BACKEND_TOOLTIP = "Run ./start.sh locally for 24/7 headless counting";
@@ -72,16 +68,15 @@
         0.15,
         0.85
       ),
-      estimate_subtypes: src.estimate_subtypes !== undefined ? Boolean(src.estimate_subtypes) : true
+      estimate_subtypes: false
     };
   }
 
   function normalizeClass(raw) {
     const low = String(raw || "").trim().toLowerCase();
     if (low === "motorcycle" || low === "scooter" || low === "moped") return "motorbike";
-    if (low === "bike" || low === "cyclist") return "bicycle";
     if (low === "pedestrian" || low === "human") return "person";
-    if (low === "van" || low === "crossover") return "suv";
+    if (low === "suv" || low === "pickup" || low === "van" || low === "crossover" || low === "sedan") return "car";
     if (low === "lorry" || low === "semi" || low === "trailer") return "truck";
     if (CLASS_META[low]) return low;
     return "car";
@@ -119,16 +114,72 @@
     };
   }
 
-  function refineVehicleClass(label, bbox, estimateSubtypes = true) {
-    const norm = normalizeClass(label);
-    if (!estimateSubtypes || norm !== "car") return norm;
-    const w = Math.max(0.001, (bbox[2] || 0) - (bbox[0] || 0));
-    const h = Math.max(0.001, (bbox[3] || 0) - (bbox[1] || 0));
-    const area = w * h;
-    const aspect = w / h;
-    if (area >= 0.042 && aspect >= 1.68) return "pickup";
-    if (area >= 0.036 && aspect >= 1.05 && aspect < 1.68) return "suv";
-    return "car";
+  function refineVehicleClass(label, _bbox, _estimateSubtypes = false) {
+    return normalizeClass(label);
+  }
+
+  function makeEmptyInFrame() {
+    const byType = {};
+    ALL_CLASSES.forEach((cls) => {
+      byType[cls] = 0;
+    });
+    return {
+      total: 0,
+      vehicles: 0,
+      people: 0,
+      by_type: byType
+    };
+  }
+
+  function computeInFrameSummary(activeTracks, backendInFrame) {
+    const summary = makeEmptyInFrame();
+    if (backendInFrame && typeof backendInFrame === "object") {
+      const bType = backendInFrame.by_type && typeof backendInFrame.by_type === "object"
+        ? backendInFrame.by_type
+        : null;
+      if (bType) {
+        for (const rawKey of Object.keys(bType)) {
+          const val = Math.max(0, Number(bType[rawKey] || 0) || 0);
+          if (val <= 0) continue;
+          const cls = normalizeClass(rawKey);
+          summary.by_type[cls] = (summary.by_type[cls] || 0) + val;
+        }
+        let veh = 0;
+        let ppl = 0;
+        ALL_CLASSES.forEach((cls) => {
+          const cnt = summary.by_type[cls] || 0;
+          if (CLASS_META[cls].group === "people") ppl += cnt;
+          else veh += cnt;
+        });
+        summary.vehicles = Number.isFinite(Number(backendInFrame.vehicles)) ? Number(backendInFrame.vehicles) : veh;
+        summary.people = Number.isFinite(Number(backendInFrame.people)) ? Number(backendInFrame.people) : ppl;
+        summary.total = Number.isFinite(Number(backendInFrame.total))
+          ? Number(backendInFrame.total)
+          : summary.vehicles + summary.people;
+        return summary;
+      }
+      if (Number.isFinite(Number(backendInFrame.total))) {
+        summary.vehicles = Math.max(0, Number(backendInFrame.vehicles || 0) || 0);
+        summary.people = Math.max(0, Number(backendInFrame.people || 0) || 0);
+        summary.total = Math.max(0, Number(backendInFrame.total || 0) || 0);
+        return summary;
+      }
+    }
+
+    const list = Array.isArray(activeTracks) ? activeTracks : [];
+    for (let i = 0; i < list.length; i += 1) {
+      const tr = list[i];
+      if (!tr) continue;
+      const cls = normalizeClass(tr.obj_class);
+      summary.by_type[cls] = (summary.by_type[cls] || 0) + 1;
+      summary.total += 1;
+      if (CLASS_META[cls] && CLASS_META[cls].group === "people") {
+        summary.people += 1;
+      } else {
+        summary.vehicles += 1;
+      }
+    }
+    return summary;
   }
 
   /* ------------------------ Persistent Local Event Store --------------------- */
@@ -298,7 +349,7 @@
     return inter / (areaA + areaB - inter);
   }
 
-  function classifyMotionGeometry(bbox, density, speed) {
+  function classifyMotionGeometry(bbox, _density, speed) {
     const w = Math.max(0.001, bbox[2] - bbox[0]);
     const h = Math.max(0.001, bbox[3] - bbox[1]);
     const area = w * h;
@@ -316,21 +367,9 @@
     if (area >= 0.085 || (area >= 0.062 && ar >= 1.75)) {
       return { objClass: "truck", confidence: 0.7 };
     }
-    // Bicycle: compact moderate-speed narrow-to-square
-    if (area < 0.024 && ar >= 0.52 && ar <= 1.25 && speed < 0.42 && density < 0.72) {
-      return { objClass: "bicycle", confidence: 0.6 };
-    }
     // Motorbike: compact fast mover
-    if (area < 0.032 && ar >= 0.62 && ar <= 1.5 && speed >= 0.42) {
+    if (area < 0.03 && ar >= 0.62 && ar <= 1.5 && speed >= 0.38) {
       return { objClass: "motorbike", confidence: 0.65 };
-    }
-    // Pickup: medium-large elongated
-    if (area >= 0.042 && area < 0.09 && ar >= 1.65) {
-      return { objClass: "pickup", confidence: 0.66 };
-    }
-    // SUV: medium-large taller/boxier
-    if (area >= 0.036 && area < 0.09 && ar >= 1.02 && ar < 1.65) {
-      return { objClass: "suv", confidence: 0.68 };
     }
     // Standard Car
     return { objClass: "car", confidence: 0.74 };
@@ -341,7 +380,8 @@
       this.config = cloneConfig(config);
       this.nextId = 1;
       this.tracks = new Map();
-      this.maxMissed = 7;
+      this.maxMissed = 12;
+      this.maxDist = 0.24;
     }
 
     updateConfig(nextConfig) {
@@ -353,25 +393,41 @@
       this.nextId = 1;
     }
 
-    update(detections, nowSec, isMotionShape = true) {
+    update(detections, nowSec, isMotionShape = false) {
       const line = this.config.line;
       const events = [];
       const detList = Array.isArray(detections) ? detections : [];
       const trackIds = Array.from(this.tracks.keys());
 
-      // Build candidate assignment pairs sorted by combined IoU & centroid proximity
+      // Velocity-predicted centroid + IoU matching so fast highway vehicles AND stopped vehicles keep IDs cleanly
       const pairs = [];
       for (let ti = 0; ti < trackIds.length; ti += 1) {
         const tid = trackIds[ti];
         const tr = this.tracks.get(tid);
+        const stepScale = Math.min(tr.missed + 1, 4);
+        const predCx = clamp(tr.cx + tr.vx * stepScale, 0, 1);
+        const predCy = clamp(tr.cy + tr.vy * stepScale, 0, 1);
+        const predBbox = [
+          tr.bbox[0] + tr.vx * stepScale,
+          tr.bbox[1] + tr.vy * stepScale,
+          tr.bbox[2] + tr.vx * stepScale,
+          tr.bbox[3] + tr.vy * stepScale
+        ];
+        const trGroup = CLASS_META[tr.obj_class] ? CLASS_META[tr.obj_class].group : "vehicles";
+
         for (let di = 0; di < detList.length; di += 1) {
           const det = detList[di];
           const cx = (det.bbox[0] + det.bbox[2]) * 0.5;
           const cy = (det.bbox[1] + det.bbox[3]) * 0.5;
-          const dist = Math.hypot(cx - tr.cx, cy - tr.cy);
-          const iou = computeIoU(tr.bbox, det.bbox);
-          if (iou >= 0.08 || dist <= 0.16) {
-            const score = iou * 2.2 + Math.max(0, 0.22 - dist) * 3.0;
+          const predDist = Math.hypot(cx - predCx, cy - predCy);
+          const rawDist = Math.hypot(cx - tr.cx, cy - tr.cy);
+          const dist = Math.min(predDist, rawDist);
+          const iou = Math.max(computeIoU(tr.bbox, det.bbox), computeIoU(predBbox, det.bbox));
+          if (iou >= 0.05 || dist <= this.maxDist) {
+            const detCls = normalizeClass(det.obj_class);
+            const detGroup = CLASS_META[detCls] ? CLASS_META[detCls].group : "vehicles";
+            const classBonus = detGroup === trGroup ? (detCls === tr.obj_class ? 0.22 : 0.1) : -0.06;
+            const score = iou * 2.4 + Math.max(0, this.maxDist - dist) * 3.2 + classBonus;
             pairs.push({ tid, di, score });
           }
         }
@@ -394,8 +450,21 @@
         const cx = (det.bbox[0] + det.bbox[2]) * 0.5;
         const cy = (det.bbox[1] + det.bbox[3]) * 0.5;
         const dt = Math.max(0.03, nowSec - tr.lastSeen);
-        const instSpeed = Math.hypot(cx - prevCx, cy - prevCy) / dt;
+        const moveDist = Math.hypot(cx - prevCx, cy - prevCy);
+        const instSpeed = moveDist / dt;
         tr.speed = tr.speed * 0.65 + instSpeed * 0.35;
+
+        // Update per-step velocity (dampen quickly when vehicle is stopped so boxes stay rock-steady)
+        const stepCount = Math.max(1, tr.missed + 1);
+        const instVx = (cx - prevCx) / stepCount;
+        const instVy = (cy - prevCy) / stepCount;
+        if (Math.hypot(instVx, instVy) < 0.004) {
+          tr.vx *= 0.4;
+          tr.vy *= 0.4;
+        } else {
+          tr.vx = tr.vx * 0.55 + instVx * 0.45;
+          tr.vy = tr.vy * 0.55 + instVy * 0.45;
+        }
 
         let cls = det.obj_class;
         let conf = det.confidence || 0.7;
@@ -404,7 +473,7 @@
           cls = refined.objClass;
           conf = refined.confidence;
         } else {
-          cls = refineVehicleClass(cls, det.bbox, this.config.estimate_subtypes);
+          cls = refineVehicleClass(cls, det.bbox, false);
         }
 
         // Smooth class votes so label stabilizes cleanly
@@ -431,12 +500,13 @@
         tr.trail.push([cx, cy]);
         if (tr.trail.length > 10) tr.trail.shift();
 
-        // Check line crossing once track is stable (hits >= 2) and hasn't crossed yet
+        // Check line crossing once track has at least 2 observations and genuine movement
         const prevSide = signedSide(line, prevCx, prevCy);
         const currSide = signedSide(line, cx, cy);
         if (
           !tr.crossed &&
           tr.hits >= 2 &&
+          moveDist >= 0.003 &&
           prevSide !== 0 &&
           currSide !== 0 &&
           ((prevSide < 0 && currSide > 0) || (prevSide > 0 && currSide < 0)) &&
@@ -480,7 +550,7 @@
           cls = initial.objClass;
           conf = initial.confidence;
         } else {
-          cls = refineVehicleClass(cls, det.bbox, this.config.estimate_subtypes);
+          cls = refineVehicleClass(cls, det.bbox, false);
         }
         const id = this.nextId;
         this.nextId += 1;
@@ -491,10 +561,12 @@
           cy,
           prevCx: cx,
           prevCy: cy,
+          vx: 0,
+          vy: 0,
           obj_class: cls,
           confidence: conf,
           votes: { [cls]: 1 },
-          speed: 0.25,
+          speed: 0,
           missed: 0,
           hits: 1,
           crossed: false,
@@ -517,7 +589,7 @@
 
       const activeTracks = [];
       for (const tr of this.tracks.values()) {
-        if (tr.missed > 2) continue;
+        if (tr.missed > 3) continue;
         const group = CLASS_META[tr.obj_class] ? CLASS_META[tr.obj_class].group : "vehicles";
         if (group === "people" && !this.config.count_people) continue;
         if (group === "vehicles" && !this.config.count_vehicles) continue;
@@ -533,7 +605,7 @@
         });
       }
 
-      return { events, activeTracks };
+      return { events, activeTracks, inFrame: computeInFrameSummary(activeTracks, null) };
     }
   }
 
@@ -775,96 +847,169 @@
     }
   }
 
-  /* -------- Optional Local Same-Origin ONNX YOLO Detector (Zero CDN!) -------- */
+  /* -------- Same-Origin Neural-Network ONNX YOLOv8n Detector (Zero CDN!) ----- */
 
   const COCO_TO_CANONICAL = {
     0: "person",
-    1: "bicycle",
     2: "car",
     3: "motorbike",
     5: "bus",
     7: "truck"
   };
 
+  const TARGET_COCO_INDICES = [0, 2, 3, 5, 7];
+
   const LocalOnnxRuntime = {
     checked: false,
     available: false,
     loading: false,
+    initPromise: null,
+    status: "idle", // "idle" | "loading" | "ready" | "error"
+    statusMessage: "",
+    errorReason: "",
     session: null,
     inputName: null,
+    inputW: 640,
+    inputH: 480,
+    inputBuf: null,
     classNames: null,
     canvas: null,
     ctx: null,
+    listeners: [],
 
-    async probeAndInit() {
-      if (this.checked) return this.available;
-      if (this.loading) return false;
-      this.loading = true;
-      try {
-        // Strictly relative same-origin check (never touches external CDNs)
-        const modelHead = await fetch("/models/yolov8n.onnx", { method: "HEAD" });
-        if (!modelHead.ok) {
-          this.checked = true;
-          this.available = false;
-          return false;
-        }
+    onStatusChange(fn) {
+      if (typeof fn === "function") this.listeners.push(fn);
+    },
 
-        if (!window.ort) {
-          const ortHead = await fetch("/models/ort.min.js", { method: "HEAD" });
-          if (!ortHead.ok) {
-            this.checked = true;
-            this.available = false;
-            return false;
-          }
-          await new Promise((resolve, reject) => {
-            const s = document.createElement("script");
-            s.src = "/models/ort.min.js";
-            s.onload = resolve;
-            s.onerror = reject;
-            document.head.appendChild(s);
-          });
-        }
-
-        if (!window.ort || !window.ort.InferenceSession) {
-          this.checked = true;
-          this.available = false;
-          return false;
-        }
-
-        // Optional custom classes.json for specialized vehicle subtype models
+    _setStatus(status, message) {
+      this.status = status;
+      this.statusMessage = message || "";
+      for (let i = 0; i < this.listeners.length; i += 1) {
         try {
-          const clsRes = await fetch("/models/classes.json");
-          if (clsRes.ok) {
-            const parsed = await clsRes.json();
-            if (Array.isArray(parsed) || (parsed && typeof parsed === "object")) {
-              this.classNames = parsed;
-            }
-          }
+          this.listeners[i](status, this.statusMessage);
         } catch {
-          // optional
+          // ignore listener errors
         }
-
-        this.session = await window.ort.InferenceSession.create("/models/yolov8n.onnx", {
-          executionProviders: ["wasm"]
-        });
-        this.inputName = this.session.inputNames[0];
-        this.canvas = document.createElement("canvas");
-        this.canvas.width = 640;
-        this.canvas.height = 640;
-        this.ctx = this.canvas.getContext("2d", { willReadFrequently: true });
-        this.checked = true;
-        this.available = true;
-        return true;
-      } catch {
-        this.checked = true;
-        this.available = false;
-        return false;
-      } finally {
-        this.loading = false;
       }
     },
 
-    async detect(mediaEl, confidence = 0.35, estimateSubtypes = true) {
+    _resolveInputDims(session, inputName) {
+      let inH = 480;
+      let inW = 640;
+      try {
+        const meta = session && session.inputMetadata;
+        let entry = null;
+        if (Array.isArray(meta) && meta.length > 0) {
+          entry = meta.find((m) => m && m.name === inputName) || meta[0];
+        } else if (meta && typeof meta === "object") {
+          entry = (inputName && meta[inputName]) || meta[Object.keys(meta)[0]];
+        }
+        const shape = entry && Array.isArray(entry.shape) ? entry.shape : null;
+        if (shape && shape.length >= 4) {
+          const h = Number(shape[2]);
+          const w = Number(shape[3]);
+          if (Number.isFinite(h) && h >= 64 && h <= 2048) inH = Math.round(h);
+          if (Number.isFinite(w) && w >= 64 && w <= 2048) inW = Math.round(w);
+        }
+      } catch {
+        inH = 480;
+        inW = 640;
+      }
+      return { inH, inW };
+    },
+
+    async probeAndInit() {
+      if (this.available && this.session) return true;
+      if (this.initPromise) return this.initPromise;
+
+      this.loading = true;
+      this.errorReason = "";
+      this._setStatus("loading", "Loading YOLOv8n AI model (12 MB)...");
+
+      this.initPromise = (async () => {
+        try {
+          // Strictly relative same-origin check (zero external CDNs)
+          const modelHead = await fetch("/models/yolov8n.onnx", { method: "HEAD" });
+          if (!modelHead.ok) {
+            throw new Error(`Model unavailable (HTTP ${modelHead.status})`);
+          }
+
+          if (!window.ort) {
+            this._setStatus("loading", "Loading ONNX Runtime WASM engine...");
+            const ortHead = await fetch("/models/ort.wasm.min.js", { method: "HEAD" });
+            if (!ortHead.ok) {
+              throw new Error(`ONNX Runtime unavailable (HTTP ${ortHead.status})`);
+            }
+            await new Promise((resolve, reject) => {
+              const s = document.createElement("script");
+              s.src = "/models/ort.wasm.min.js";
+              s.onload = resolve;
+              s.onerror = () => reject(new Error("Failed to load /models/ort.wasm.min.js"));
+              document.head.appendChild(s);
+            });
+          }
+
+          if (!window.ort || !window.ort.InferenceSession) {
+            throw new Error("ONNX Runtime failed to initialize window.ort");
+          }
+
+          // Configure same-origin WASM binaries & single-threaded mode (works without COOP/COEP headers)
+          if (window.ort.env && window.ort.env.wasm) {
+            window.ort.env.wasm.wasmPaths = "/models/";
+            window.ort.env.wasm.numThreads = 1;
+          }
+
+          // Optional custom classes.json
+          try {
+            const clsRes = await fetch("/models/classes.json");
+            if (clsRes.ok) {
+              const parsed = await clsRes.json();
+              if (Array.isArray(parsed) || (parsed && typeof parsed === "object")) {
+                this.classNames = parsed;
+              }
+            }
+          } catch {
+            // optional
+          }
+
+          this._setStatus("loading", "Loading YOLOv8n AI model (12 MB)...");
+          this.session = await window.ort.InferenceSession.create("/models/yolov8n.onnx", {
+            executionProviders: ["wasm"]
+          });
+          this.inputName = this.session.inputNames[0];
+
+          const dims = this._resolveInputDims(this.session, this.inputName);
+          this.inputH = dims.inH;
+          this.inputW = dims.inW;
+          this.canvas = document.createElement("canvas");
+          this.canvas.width = this.inputW;
+          this.canvas.height = this.inputH;
+          this.ctx = this.canvas.getContext("2d", { willReadFrequently: true });
+          this.inputBuf = new Float32Array(3 * this.inputW * this.inputH);
+
+          this.checked = true;
+          this.available = true;
+          this._setStatus("ready", "Browser YOLOv8n AI Ready");
+          return true;
+        } catch (err) {
+          this.checked = true;
+          this.available = false;
+          this.session = null;
+          this.errorReason = err && err.message ? String(err.message) : "Unable to load YOLOv8n ONNX model";
+          this._setStatus("error", `YOLOv8n unavailable (${this.errorReason})`);
+          return false;
+        } finally {
+          this.loading = false;
+          if (!this.available) {
+            this.initPromise = null;
+          }
+        }
+      })();
+
+      return this.initPromise;
+    },
+
+    async detect(mediaEl, confidence = 0.28) {
       if (!this.available || !this.session || !this.ctx || !mediaEl) {
         return { ok: false, tainted: false, detections: [] };
       }
@@ -872,72 +1017,124 @@
       const natH = mediaEl.videoHeight || mediaEl.naturalHeight || 0;
       if (natW < 8 || natH < 8) return { ok: false, tainted: false, detections: [] };
 
+      const inW = this.inputW || 640;
+      const inH = this.inputH || 480;
+
+      // Exact aspect-preserving letterbox onto inW x inH canvas with standard YOLO pad color rgb(114,114,114)
+      const scale = Math.min(inW / natW, inH / natH);
+      const newW = Math.max(1, Math.round(natW * scale));
+      const newH = Math.max(1, Math.round(natH * scale));
+      const padX = Math.floor((inW - newW) * 0.5);
+      const padY = Math.floor((inH - newH) * 0.5);
+
       let imgData;
       try {
-        this.ctx.drawImage(mediaEl, 0, 0, 640, 640);
-        imgData = this.ctx.getImageData(0, 0, 640, 640).data;
+        this.ctx.fillStyle = "rgb(114, 114, 114)";
+        this.ctx.fillRect(0, 0, inW, inH);
+        this.ctx.drawImage(mediaEl, 0, 0, natW, natH, padX, padY, newW, newH);
+        imgData = this.ctx.getImageData(0, 0, inW, inH).data;
       } catch (err) {
-        const isTaint = err && err.name === "SecurityError";
+        const isTaint = err && (err.name === "SecurityError" || String(err.message || "").toLowerCase().includes("tainted"));
         return { ok: false, tainted: Boolean(isTaint), detections: [] };
       }
 
-      const size = 640 * 640;
-      const input = new Float32Array(3 * size);
+      const size = inW * inH;
+      if (!this.inputBuf || this.inputBuf.length !== 3 * size) {
+        this.inputBuf = new Float32Array(3 * size);
+      }
+      const input = this.inputBuf;
+      const inv255 = 1 / 255;
       for (let i = 0, p = 0; i < size; i += 1, p += 4) {
-        input[i] = imgData[p] / 255;
-        input[size + i] = imgData[p + 1] / 255;
-        input[size * 2 + i] = imgData[p + 2] / 255;
+        input[i] = imgData[p] * inv255;
+        input[size + i] = imgData[p + 1] * inv255;
+        input[size * 2 + i] = imgData[p + 2] * inv255;
       }
 
+      let tensor = null;
+      let outputs = null;
       try {
-        const tensor = new window.ort.Tensor("float32", input, [1, 3, 640, 640]);
-        const outputs = await this.session.run({ [this.inputName]: tensor });
+        tensor = new window.ort.Tensor("float32", input, [1, 3, inH, inW]);
+        outputs = await this.session.run({ [this.inputName]: tensor });
         const firstOut = outputs[this.session.outputNames[0]];
         const dims = firstOut.dims;
         const data = firstOut.data;
 
         const candidates = [];
         if (dims.length === 3) {
-          // YOLOv8 shape: [1, 4 + C, N]
-          const channels = dims[1];
-          const numBoxes = dims[2];
+          // Standard YOLOv8 shape: [1, 4 + C, N] (e.g. [1, 84, 6300])
+          const isChannelFirst = dims[1] <= dims[2];
+          const channels = isChannelFirst ? dims[1] : dims[2];
+          const numBoxes = isChannelFirst ? dims[2] : dims[1];
           const numClasses = channels - 4;
+          const useCustom = Boolean(this.classNames);
+
           for (let i = 0; i < numBoxes; i += 1) {
             let bestClsIdx = -1;
             let bestScore = confidence;
-            for (let c = 0; c < numClasses; c += 1) {
-              const score = data[(4 + c) * numBoxes + i];
-              if (score > bestScore) {
-                bestScore = score;
-                bestClsIdx = c;
+
+            if (useCustom) {
+              for (let c = 0; c < numClasses; c += 1) {
+                const score = isChannelFirst ? data[(4 + c) * numBoxes + i] : data[i * channels + (4 + c)];
+                if (score > bestScore) {
+                  bestScore = score;
+                  bestClsIdx = c;
+                }
+              }
+            } else {
+              for (let k = 0; k < TARGET_COCO_INDICES.length; k += 1) {
+                const c = TARGET_COCO_INDICES[k];
+                if (c >= numClasses) continue;
+                const score = isChannelFirst ? data[(4 + c) * numBoxes + i] : data[i * channels + (4 + c)];
+                if (score > bestScore) {
+                  bestScore = score;
+                  bestClsIdx = c;
+                }
               }
             }
             if (bestClsIdx < 0) continue;
 
             let mapped = null;
-            if (this.classNames) {
+            if (useCustom) {
               const rawName = Array.isArray(this.classNames)
                 ? this.classNames[bestClsIdx]
                 : this.classNames[String(bestClsIdx)];
-              if (rawName) mapped = normalizeClass(rawName);
+              if (rawName) {
+                const low = String(rawName).trim().toLowerCase();
+                if (low === "bicycle" || low === "bike") continue;
+                mapped = normalizeClass(rawName);
+              }
             } else if (COCO_TO_CANONICAL[bestClsIdx]) {
               mapped = COCO_TO_CANONICAL[bestClsIdx];
             }
             if (!mapped) continue;
 
-            const cx = data[i] / 640;
-            const cy = data[numBoxes + i] / 640;
-            const bw = data[2 * numBoxes + i] / 640;
-            const bh = data[3 * numBoxes + i] / 640;
-            const bbox = [
-              clamp(cx - bw * 0.5, 0, 1),
-              clamp(cy - bh * 0.5, 0, 1),
-              clamp(cx + bw * 0.5, 0, 1),
-              clamp(cy + bh * 0.5, 0, 1)
-            ];
+            let rawCx = isChannelFirst ? data[i] : data[i * channels];
+            let rawCy = isChannelFirst ? data[numBoxes + i] : data[i * channels + 1];
+            let rawBw = isChannelFirst ? data[2 * numBoxes + i] : data[i * channels + 2];
+            let rawBh = isChannelFirst ? data[3 * numBoxes + i] : data[i * channels + 3];
+
+            // Handle normalized-coord exports defensively if coordinates are in [0..1]
+            if (rawCx <= 2 && rawCy <= 2 && rawBw <= 2 && rawBh <= 2) {
+              rawCx *= inW;
+              rawCy *= inH;
+              rawBw *= inW;
+              rawBh *= inH;
+            }
+
+            // Un-letterbox from inW x inH canvas back to [0..1] original video coordinates
+            const lx1 = rawCx - rawBw * 0.5;
+            const ly1 = rawCy - rawBh * 0.5;
+            const lx2 = rawCx + rawBw * 0.5;
+            const ly2 = rawCy + rawBh * 0.5;
+            const x1 = clamp((lx1 - padX) / newW, 0, 1);
+            const y1 = clamp((ly1 - padY) / newH, 0, 1);
+            const x2 = clamp((lx2 - padX) / newW, 0, 1);
+            const y2 = clamp((ly2 - padY) / newH, 0, 1);
+            if (x2 - x1 < 0.005 || y2 - y1 < 0.005) continue;
+
             candidates.push({
-              bbox,
-              obj_class: refineVehicleClass(mapped, bbox, estimateSubtypes),
+              bbox: [x1, y1, x2, y2],
+              obj_class: mapped,
               confidence: bestScore,
               fromModel: true
             });
@@ -957,11 +1154,31 @@
             }
           }
           if (!drop) kept.push(cur);
+          if (kept.length >= 80) break;
         }
 
         return { ok: true, tainted: false, detections: kept };
       } catch {
         return { ok: false, tainted: false, detections: [] };
+      } finally {
+        if (tensor && typeof tensor.dispose === "function") {
+          try {
+            tensor.dispose();
+          } catch {
+            // ignore
+          }
+        }
+        if (outputs) {
+          for (const k in outputs) {
+            if (outputs[k] && typeof outputs[k].dispose === "function") {
+              try {
+                outputs[k].dispose();
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
       }
     }
   };
@@ -974,6 +1191,7 @@
     initialized: false,
     openCamId: null,
     engineMode: "browser", // "browser" | "backend"
+    userSelectedEngine: false,
     breakdownWindow: "1h",
     backendStatus: {
       mode: "local",
@@ -1003,7 +1221,8 @@
     uiTickTimer: null,
     renderRafId: null,
     lineSyncTimer: null,
-    lastCloudSnapPoll: 0
+    lastCloudSnapPoll: 0,
+    lastCloudMp4Refresh: 0
   };
 
   function cacheDom() {
@@ -1037,6 +1256,11 @@
     dom.countPeople = qs("analytics-count-people");
     dom.confidence = qs("analytics-confidence");
     dom.confidenceVal = qs("analytics-confidence-val");
+
+    dom.inFrameCard = qs("analytics-inframe-card");
+    dom.inFrameDot = qs("analytics-inframe-dot");
+    dom.inFrameSummary = qs("analytics-inframe-summary");
+    dom.inFrameChips = qs("analytics-inframe-chips");
 
     dom.kpi1m = qs("analytics-kpi-1m");
     dom.kpiIn = qs("analytics-kpi-in");
@@ -1088,10 +1312,14 @@
       sess = {
         camId,
         running: false,
+        loadingModel: false,
+        usingFallback: false,
+        runToken: 0,
         config: cfg,
         detector: new MotionBlobDetector(),
         tracker: new LineCrossingTracker(cfg),
         activeTracks: [],
+        inFrame: makeEmptyInFrame(),
         fps: 0,
         lastTickAt: 0,
         frameTimer: null,
@@ -1099,7 +1327,7 @@
         tainted: false,
         proxyImg: null,
         proxyLastFetch: 0,
-        engineLabel: "Browser Motion/Shape"
+        engineLabel: "Browser YOLOv8n AI"
       };
       studio.browserSessions.set(camId, sess);
     }
@@ -1340,11 +1568,12 @@
       let result;
       let usedOnnx = false;
       if (LocalOnnxRuntime.available) {
-        result = await LocalOnnxRuntime.detect(mediaEl, sess.config.confidence, sess.config.estimate_subtypes);
-        usedOnnx = result.ok;
-      }
-      if (!usedOnnx) {
+        result = await LocalOnnxRuntime.detect(mediaEl, sess.config.confidence);
+        usedOnnx = true;
+      } else if (sess.usingFallback) {
         result = sess.detector.detectFromElement(mediaEl, sess.config.confidence);
+      } else {
+        return;
       }
 
       if (result.tainted) {
@@ -1365,13 +1594,14 @@
 
       if (!result.ok) return;
 
-      sess.engineLabel = usedOnnx ? "Browser YOLO ONNX" : "Browser Motion/Shape";
-      if (studio.openCamId === camId && dom.feedNotice && !sess.tainted) {
+      sess.engineLabel = usedOnnx ? "Browser YOLOv8n AI" : "Motion Fallback (Moving Only)";
+      if (studio.openCamId === camId && dom.feedNotice && !sess.tainted && usedOnnx) {
         dom.feedNotice.hidden = true;
       }
 
       const tracked = sess.tracker.update(result.detections, nowSec, !usedOnnx);
       sess.activeTracks = tracked.activeTracks;
+      sess.inFrame = tracked.inFrame || computeInFrameSummary(tracked.activeTracks, null);
 
       if (sess.lastTickAt > 0) {
         const dt = (nowMs - sess.lastTickAt) / 1000;
@@ -1397,55 +1627,104 @@
             pushFlash(evt.cx, evt.cy, evt.direction, evt.obj_class);
           }
         });
-        if (studio.openCamId === camId && studio.engineMode === "browser") {
-          renderAnalyticsDashboard();
-        }
         updateCameraCardPills();
+      }
+
+      if (studio.openCamId === camId && studio.engineMode === "browser") {
+        renderAnalyticsDashboard();
       }
     } finally {
       sess.busy = false;
     }
   }
 
-  function startBrowserSession(camId) {
+  function scheduleNextBrowserFrame(camId, token) {
+    const sess = studio.browserSessions.get(camId);
+    if (!sess || !sess.running || sess.runToken !== token) return;
+    const delayMs = LocalOnnxRuntime.available ? 60 : 120;
+    sess.frameTimer = window.setTimeout(async () => {
+      sess.frameTimer = null;
+      if (!sess.running || sess.runToken !== token) return;
+      if (!document.hidden) {
+        await stepBrowserSession(camId);
+      }
+      scheduleNextBrowserFrame(camId, token);
+    }, delayMs);
+  }
+
+  async function startBrowserSession(camId) {
     const sess = getOrCreateBrowserSession(camId);
     if (sess.running) return;
+    const app = appBridge();
+
+    sess.runToken += 1;
+    const myToken = sess.runToken;
     sess.running = true;
+    sess.loadingModel = !LocalOnnxRuntime.available;
+    sess.usingFallback = false;
     sess.tainted = false;
     sess.fps = 0;
     sess.lastTickAt = 0;
+    sess.activeTracks = [];
+    sess.inFrame = makeEmptyInFrame();
     sess.detector.reset();
     sess.tracker.updateConfig(sess.config);
     sess.tracker.reset();
 
-    // Probe optional local same-origin ONNX model silently in background
-    LocalOnnxRuntime.probeAndInit().then((ok) => {
-      if (ok && studio.openCamId === camId) {
-        syncEngineSelectorUI();
-      }
-    });
-
-    const intervalMs = LocalOnnxRuntime.available ? 180 : 120;
-    sess.frameTimer = window.setInterval(() => {
-      if (!document.hidden) {
-        stepBrowserSession(camId);
-      }
-    }, intervalMs);
-
-    updateCameraCardPills();
     if (studio.openCamId === camId) {
+      syncEngineSelectorUI();
       renderAnalyticsDashboard();
     }
+    updateCameraCardPills();
+
+    // Always await real YOLOv8n neural-network init before falling back to Motion/Shape!
+    const yoloReady = await LocalOnnxRuntime.probeAndInit();
+
+    // Check if user stopped or removed session while model was downloading
+    if (!sess.running || sess.runToken !== myToken) {
+      sess.loadingModel = false;
+      return;
+    }
+
+    sess.loadingModel = false;
+    if (yoloReady) {
+      sess.usingFallback = false;
+      sess.engineLabel = "Browser YOLOv8n AI";
+      if (studio.openCamId === camId && dom.feedNotice && !sess.tainted) {
+        dom.feedNotice.hidden = true;
+      }
+    } else {
+      sess.usingFallback = true;
+      sess.engineLabel = "Motion Fallback (Moving Only)";
+      const warnMsg = `YOLOv8n neural-network model could not load (${LocalOnnxRuntime.errorReason || "unavailable"}) — Motion fallback active (detects moving objects only, not stopped vehicles).`;
+      if (studio.openCamId === camId) {
+        showFeedNotice(warnMsg);
+      }
+      if (app) {
+        app.showToast("YOLOv8n model unavailable — running Motion fallback (moving objects only).", "warning", 5200);
+      }
+    }
+
+    if (studio.openCamId === camId) {
+      syncEngineSelectorUI();
+      renderAnalyticsDashboard();
+    }
+    updateCameraCardPills();
+
+    scheduleNextBrowserFrame(camId, myToken);
   }
 
   function stopBrowserSession(camId) {
     const sess = studio.browserSessions.get(camId);
     if (!sess) return;
+    sess.runToken += 1;
     sess.running = false;
+    sess.loadingModel = false;
     sess.fps = 0;
     sess.activeTracks = [];
+    sess.inFrame = makeEmptyInFrame();
     if (sess.frameTimer !== null) {
-      window.clearInterval(sess.frameTimer);
+      window.clearTimeout(sess.frameTimer);
       sess.frameTimer = null;
     }
     updateCameraCardPills();
@@ -1486,26 +1765,52 @@
   }
 
   function stopModalFeedMedia() {
+    const app = appBridge();
     studio.feedStreamKey = null;
     if (dom.feedVideo) {
-      try {
-        dom.feedVideo.pause();
-      } catch {
-        // ignore
-      }
-      if (dom.feedVideo.getAttribute("src")) {
-        dom.feedVideo.removeAttribute("src");
+      if (app && typeof app.stopVideoElement === "function") {
+        app.stopVideoElement(dom.feedVideo);
+      } else {
         try {
-          dom.feedVideo.load();
+          dom.feedVideo.pause();
         } catch {
           // ignore
         }
+        if (dom.feedVideo.getAttribute("src")) {
+          dom.feedVideo.removeAttribute("src");
+          try {
+            dom.feedVideo.load();
+          } catch {
+            // ignore
+          }
+        }
+        dom.feedVideo.hidden = true;
       }
-      dom.feedVideo.hidden = true;
     }
     if (dom.feedImg) {
-      dom.feedImg.removeAttribute("src");
-      dom.feedImg.hidden = true;
+      if (app && typeof app.stopImageStream === "function") {
+        app.stopImageStream(dom.feedImg);
+      } else {
+        dom.feedImg.removeAttribute("src");
+        dom.feedImg.hidden = true;
+      }
+    }
+  }
+
+  function handleModalVideoFallback() {
+    if (!studio.openCamId || !isCloudMode()) return;
+    const cam = getCamera(studio.openCamId);
+    const app = appBridge();
+    if (!cam || !app) return;
+    if (app.stopVideoElement) app.stopVideoElement(dom.feedVideo);
+    if (cam.snapshot_url) {
+      studio.feedStreamKey = `an-cloud-fallback|${cam.id}|${cam.snapshot_url}`;
+      dom.feedImg.src = app.buildProxyImageUrl(cam.snapshot_url, Date.now());
+      dom.feedImg.hidden = false;
+      studio.lastCloudSnapPoll = Date.now();
+      showFeedNotice("Live video proxy failed for this camera — fell back to CORS-safe proxied snapshots.");
+    } else {
+      showFeedNotice("Unable to load this cloud stream right now. Try another live camera or run ./start.sh locally.");
     }
   }
 
@@ -1543,26 +1848,41 @@
     if (isCloudMode()) {
       const playback = app.resolveCloudPlaybackMode(cam);
       if (playback.mode === "video" && playback.url) {
-        if (dom.feedImg.getAttribute("src")) dom.feedImg.removeAttribute("src");
-        dom.feedImg.hidden = true;
-        const nextKey = `an-cloud-vid|${cam.id}|${playback.url}|${token}`;
+        if (app.stopImageStream) app.stopImageStream(dom.feedImg);
+        else {
+          if (dom.feedImg.getAttribute("src")) dom.feedImg.removeAttribute("src");
+          dom.feedImg.hidden = true;
+        }
+        const nextKey = `an-cloud-vid|${cam.id}|${playback.isHls ? "hls" : "mp4"}|${playback.url}|${token}`;
         if (studio.feedStreamKey !== nextKey) {
           studio.feedStreamKey = nextKey;
-          dom.feedVideo.crossOrigin = "anonymous";
-          dom.feedVideo.loop = Boolean(playback.isMp4);
-          dom.feedVideo.muted = true;
-          dom.feedVideo.playsInline = true;
-          dom.feedVideo.src = playback.isMp4 ? app.appendCacheBuster(playback.url, token) : playback.url;
-          dom.feedVideo.play().catch(() => {});
+          // Load BOTH MP4 & HLS through same-origin /api/proxy-image (zero CORS block, zero canvas taint!)
+          if (typeof app.attachCloudVideo === "function") {
+            app.attachCloudVideo(dom.feedVideo, playback, token, handleModalVideoFallback);
+          } else {
+            dom.feedVideo.removeAttribute("crossorigin");
+            dom.feedVideo.loop = Boolean(playback.isMp4);
+            dom.feedVideo.muted = true;
+            dom.feedVideo.playsInline = true;
+            dom.feedVideo.src = app.buildProxyImageUrl(playback.url, playback.isMp4 ? token : null);
+            dom.feedVideo.play().catch(() => {});
+          }
+          if (playback.isMp4) {
+            studio.lastCloudMp4Refresh = Date.now();
+          }
         }
         dom.feedVideo.hidden = false;
-      } else if (playback.url) {
-        if (dom.feedVideo.getAttribute("src")) {
-          dom.feedVideo.pause();
-          dom.feedVideo.removeAttribute("src");
-          dom.feedVideo.hidden = true;
+      } else if (playback.mode === "mjpeg" && playback.url) {
+        if (app.stopVideoElement) app.stopVideoElement(dom.feedVideo);
+        const nextKey = `an-cloud-mjpeg|${cam.id}|${playback.url}|${token}`;
+        if (studio.feedStreamKey !== nextKey) {
+          studio.feedStreamKey = nextKey;
+          dom.feedImg.src = playback.url;
         }
-        // Always route Cloud Mode images through /api/proxy-image so canvas is never CORS-tainted!
+        dom.feedImg.hidden = false;
+      } else if (playback.url) {
+        if (app.stopVideoElement) app.stopVideoElement(dom.feedVideo);
+        // Always route Cloud Mode snapshots through /api/proxy-image so canvas is never CORS-tainted!
         const nextKey = `an-cloud-img|${cam.id}|${playback.url}|${token}`;
         if (studio.feedStreamKey !== nextKey) {
           studio.feedStreamKey = nextKey;
@@ -1572,16 +1892,12 @@
         dom.feedImg.hidden = false;
       }
     } else {
-      // Local mode: same-origin MJPEG stream
-      if (dom.feedVideo.getAttribute("src")) {
-        dom.feedVideo.pause();
-        dom.feedVideo.removeAttribute("src");
-        dom.feedVideo.hidden = true;
-      }
+      // Local mode: same-origin MJPEG stream with fresh cache-buster (&view=analytics)
+      if (app.stopVideoElement) app.stopVideoElement(dom.feedVideo);
       const nextKey = `an-local|${cam.id}|${cam.stream_url || ""}|${token}`;
       if (studio.feedStreamKey !== nextKey) {
         studio.feedStreamKey = nextKey;
-        dom.feedImg.src = `/api/cameras/${encodeURIComponent(cam.id)}/stream?t=${encodeURIComponent(token)}`;
+        dom.feedImg.src = `/api/cameras/${encodeURIComponent(cam.id)}/stream?t=${encodeURIComponent(token)}&view=analytics&ts=${Date.now()}`;
       }
       dom.feedImg.hidden = false;
     }
@@ -1593,11 +1909,25 @@
     const app = appBridge();
     if (!cam || !app || !cam.enabled) return;
     const playback = app.resolveCloudPlaybackMode(cam);
-    if (playback.mode !== "video" && playback.url && dom.feedImg && !dom.feedImg.hidden) {
-      const now = Date.now();
+    const now = Date.now();
+
+    if (playback.mode === "video" && playback.isMp4 && playback.url && dom.feedVideo && !dom.feedVideo.hidden) {
+      if (now - studio.lastCloudMp4Refresh >= 60000) {
+        studio.lastCloudMp4Refresh = now;
+        dom.feedVideo.src = app.buildProxyImageUrl(playback.url, now);
+        dom.feedVideo.play().catch(() => {});
+      }
+      return;
+    }
+
+    const snapTarget = playback.mode === "snapshot"
+      ? playback.url
+      : (dom.feedImg && !dom.feedImg.hidden && cam.snapshot_url && String(dom.feedImg.getAttribute("src") || "").includes("/api/proxy-image") ? cam.snapshot_url : "");
+
+    if (snapTarget && dom.feedImg && !dom.feedImg.hidden) {
       if (now - studio.lastCloudSnapPoll >= 1500) {
         studio.lastCloudSnapPoll = now;
-        const proxied = app.buildProxyImageUrl(playback.url, now);
+        const proxied = app.buildProxyImageUrl(snapTarget, now);
         const loader = new Image();
         loader.decoding = "async";
         loader.onload = () => {
@@ -1627,12 +1957,17 @@
     if (dom.engineInfo) {
       if (studio.engineMode === "backend") {
         const b = studio.openCamId ? studio.backendData.get(studio.openCamId) : null;
-        const eng = (b && b.engine) || (studio.backendStatus.engines && studio.backendStatus.engines.active) || "local_backend";
+        const engines = studio.backendStatus.engines || {};
+        const eng = (b && b.engine) || engines.active_default || engines.active || "local_backend";
         dom.engineInfo.textContent = `Local 24/7 Backend active (${eng}) — counts persist in local SQLite even when you close this tab.`;
+      } else if (LocalOnnxRuntime.loading || LocalOnnxRuntime.status === "loading") {
+        dom.engineInfo.textContent = LocalOnnxRuntime.statusMessage || "Loading YOLOv8n AI model (12 MB)...";
       } else if (LocalOnnxRuntime.available) {
-        dom.engineInfo.textContent = "Browser YOLO ONNX active (loaded locally from /models/yolov8n.onnx) — neural-network vehicle & people detection.";
+        dom.engineInfo.textContent = "Browser YOLOv8n AI Ready — detecting stopped & moving vehicles (Car, Bus, Truck, Motorbike) and People locally in your browser.";
+      } else if (LocalOnnxRuntime.checked && !LocalOnnxRuntime.available) {
+        dom.engineInfo.textContent = `Warning: YOLOv8n ONNX unavailable (${LocalOnnxRuntime.errorReason || "model missing"}) — Motion fallback only detects moving objects.`;
       } else {
-        dom.engineInfo.textContent = "Browser Motion/Shape tracker active — drop local /models/ort.min.js + /models/yolov8n.onnx (or run ./setup_ai.sh locally) for neural-network vehicle-type accuracy.";
+        dom.engineInfo.textContent = "Browser YOLOv8n AI ready — neural-network detection for stopped & moving vehicles (Car, Bus, Truck, Motorbike) and People.";
       }
     }
   }
@@ -1660,34 +1995,100 @@
     if (!camId) {
       return {
         running: false,
-        engineLabel: "Browser AI",
+        loadingModel: false,
+        usingFallback: false,
+        engineLabel: "Browser YOLOv8n AI",
         fps: 0,
         windows: makeEmptyWindows(),
-        activeTracks: []
+        activeTracks: [],
+        inFrame: makeEmptyInFrame()
       };
     }
 
     if (studio.engineMode === "backend") {
       const b = studio.backendData.get(camId);
-      const eng = b && b.engine ? b.engine : "24/7 Backend";
+      const engines = studio.backendStatus.engines || {};
+      const eng = (b && b.engine) || engines.active_default || "24/7 Backend";
+      const activeTracks = b && Array.isArray(b.active_tracks) ? b.active_tracks : [];
       return {
         running: Boolean(b && b.running),
+        loadingModel: false,
+        usingFallback: eng === "motion_fallback",
         engineLabel: `Local 24/7 (${eng})`,
         fps: b && typeof b.fps === "number" ? b.fps : 0,
         windows: (b && b.windows) || makeEmptyWindows(),
-        activeTracks: (b && Array.isArray(b.active_tracks) ? b.active_tracks : [])
+        activeTracks,
+        inFrame: computeInFrameSummary(activeTracks, b ? b.in_frame : null)
       };
     }
 
     const sess = getOrCreateBrowserSession(camId);
-    const engLabel = LocalOnnxRuntime.available ? "Browser YOLO ONNX" : "Browser Motion/Shape";
+    const isLoadingModel = Boolean(sess.loadingModel || LocalOnnxRuntime.loading);
+    const engLabel = isLoadingModel
+      ? "Loading YOLOv8n..."
+      : LocalOnnxRuntime.available
+        ? "Browser YOLOv8n AI"
+        : LocalOnnxRuntime.checked
+          ? "Motion Fallback"
+          : "Browser YOLOv8n AI";
+    const activeTracks = sess.activeTracks || [];
     return {
       running: sess.running,
+      loadingModel: isLoadingModel,
+      usingFallback: Boolean(sess.usingFallback || (LocalOnnxRuntime.checked && !LocalOnnxRuntime.available)),
       engineLabel: engLabel,
       fps: sess.fps || 0,
       windows: LocalStore.computeWindows(camId),
-      activeTracks: sess.activeTracks || []
+      activeTracks,
+      inFrame: sess.inFrame || computeInFrameSummary(activeTracks, null)
     };
+  }
+
+  function renderInFrameStrip(inFrame, isRunning) {
+    if (!dom.inFrameSummary || !dom.inFrameChips) return;
+    const data = inFrame || makeEmptyInFrame();
+    const veh = Number(data.vehicles || 0);
+    const ppl = Number(data.people || 0);
+    const vehLabel = veh === 1 ? "Vehicle" : "Vehicles";
+    const pplLabel = ppl === 1 ? "Person" : "People";
+
+    if (dom.inFrameDot) {
+      dom.inFrameDot.classList.toggle("is-active", Boolean(isRunning && data.total > 0));
+    }
+    dom.inFrameSummary.textContent = `${veh} ${vehLabel} \u00b7 ${ppl} ${pplLabel}`;
+
+    dom.inFrameChips.replaceChildren();
+    const frag = document.createDocumentFragment();
+    const byType = data.by_type || {};
+
+    for (let i = 0; i < IN_FRAME_CHIP_ORDER.length; i += 1) {
+      const cls = IN_FRAME_CHIP_ORDER[i];
+      const meta = CLASS_META[cls];
+      if (!meta) continue;
+      const count = Number(byType[cls] || 0);
+
+      const chip = document.createElement("span");
+      chip.className = count > 0 ? "inframe-chip has-count" : "inframe-chip";
+      if (count > 0) {
+        chip.style.borderColor = meta.color;
+      }
+
+      const dot = document.createElement("span");
+      dot.className = "inframe-chip-dot";
+      dot.style.backgroundColor = meta.color;
+
+      const cntEl = document.createElement("span");
+      cntEl.className = "inframe-chip-count mono";
+      cntEl.textContent = String(count);
+
+      const lblEl = document.createElement("span");
+      lblEl.className = "inframe-chip-label";
+      lblEl.textContent = meta.label;
+
+      chip.append(dot, cntEl, lblEl);
+      frag.appendChild(chip);
+    }
+    dom.inFrameChips.appendChild(frag);
   }
 
   function renderAnalyticsDashboard() {
@@ -1702,20 +2103,32 @@
     if (dom.engineBadge) {
       dom.engineBadge.textContent = snap.engineLabel;
       dom.engineBadge.classList.toggle("is-backend", studio.engineMode === "backend");
-      dom.engineBadge.classList.toggle("is-yolo", studio.engineMode === "browser" && LocalOnnxRuntime.available);
+      dom.engineBadge.classList.toggle("is-yolo", studio.engineMode === "browser" && LocalOnnxRuntime.available && !snap.loadingModel);
+      dom.engineBadge.classList.toggle("is-loading", studio.engineMode === "browser" && snap.loadingModel);
+      dom.engineBadge.classList.toggle("is-fallback", snap.usingFallback && !snap.loadingModel);
     }
     if (dom.fpsBadge) {
       dom.fpsBadge.classList.toggle("is-running", snap.running);
-      dom.fpsBadge.textContent = snap.running
-        ? (snap.fps > 0 ? `${snap.fps.toFixed(1)} FPS` : "Running")
-        : "Idle";
+      dom.fpsBadge.textContent = snap.loadingModel
+        ? "Loading AI..."
+        : snap.running
+          ? (snap.fps > 0 ? `${snap.fps.toFixed(1)} FPS` : "Running")
+          : "Idle";
     }
 
     // Start / Stop button
     if (dom.btnToggle) {
-      dom.btnToggle.textContent = snap.running ? "Stop Counting" : "Start Counting";
-      dom.btnToggle.className = snap.running ? "btn btn-danger btn-sm" : "btn btn-live btn-sm";
+      if (studio.engineMode === "browser" && snap.running && snap.loadingModel) {
+        dom.btnToggle.textContent = "Loading YOLOv8n... (Cancel)";
+        dom.btnToggle.className = "btn btn-secondary btn-sm";
+      } else {
+        dom.btnToggle.textContent = snap.running ? "Stop Counting" : "Start Counting";
+        dom.btnToggle.className = snap.running ? "btn btn-danger btn-sm" : "btn btn-live btn-sm";
+      }
     }
+
+    // Prominent "In Frame Now" Strip (counts stopped & moving objects!)
+    renderInFrameStrip(snap.inFrame, snap.running);
 
     // KPI Pulse Strip
     const w1m = snap.windows["1m"] || makeEmptyWindow();
@@ -1725,7 +2138,11 @@
     if (dom.kpiOut) dom.kpiOut.textContent = String(w1h.out || 0);
     if (dom.kpiTracks) dom.kpiTracks.textContent = String(snap.activeTracks.length);
     if (dom.lastUpdated) {
-      dom.lastUpdated.textContent = snap.running ? `Live ${formatTimeShort(Date.now() / 1000)}` : "Standby";
+      dom.lastUpdated.textContent = snap.loadingModel
+        ? "Loading YOLOv8n"
+        : snap.running
+          ? `Live ${formatTimeShort(Date.now() / 1000)}`
+          : "Standby";
     }
 
     // 4-Window Rolling Matrix Table
@@ -1742,7 +2159,7 @@
       if (cells.ppl) cells.ppl.textContent = `${ppl.in || 0} / ${ppl.out || 0}`;
     });
 
-    // 8-Type Breakdown Card
+    // 5-Type Breakdown Card
     renderTypeBreakdown(snap.windows[studio.breakdownWindow] || makeEmptyWindow());
 
     // Recent Crossings Ticker
@@ -1951,6 +2368,30 @@
     ctx.restore();
   }
 
+  function getMediaContentRect(w, h) {
+    let natW = 0;
+    let natH = 0;
+    if (dom.feedVideo && !dom.feedVideo.hidden && dom.feedVideo.videoWidth > 0 && dom.feedVideo.videoHeight > 0) {
+      natW = dom.feedVideo.videoWidth;
+      natH = dom.feedVideo.videoHeight;
+    } else if (dom.feedImg && !dom.feedImg.hidden && dom.feedImg.naturalWidth > 0 && dom.feedImg.naturalHeight > 0) {
+      natW = dom.feedImg.naturalWidth;
+      natH = dom.feedImg.naturalHeight;
+    }
+    if (natW <= 0 || natH <= 0 || w <= 0 || h <= 0) {
+      return { x: 0, y: 0, w, h };
+    }
+    const scale = Math.min(w / natW, h / natH);
+    const drawW = natW * scale;
+    const drawH = natH * scale;
+    return {
+      x: (w - drawW) * 0.5,
+      y: (h - drawH) * 0.5,
+      w: drawW,
+      h: drawH
+    };
+  }
+
   function renderCanvasFrame() {
     if (!studio.openCamId || !dom.modal || dom.modal.hidden) {
       studio.renderRafId = null;
@@ -1961,6 +2402,10 @@
     if (dims && dom.canvas) {
       const ctx = dom.canvas.getContext("2d");
       const { w, h, dpr } = dims;
+      const mr = getMediaContentRect(w, h);
+      const toX = (nx) => mr.x + nx * mr.w;
+      const toY = (ny) => mr.y + ny * mr.h;
+
       ctx.save();
       ctx.scale(dpr, dpr);
       ctx.clearRect(0, 0, w, h);
@@ -1986,8 +2431,8 @@
           ctx.lineWidth = 2;
           ctx.beginPath();
           for (let t = 0; t < tr.trail.length; t += 1) {
-            const px = tr.trail[t][0] * w;
-            const py = tr.trail[t][1] * h;
+            const px = toX(tr.trail[t][0]);
+            const py = toY(tr.trail[t][1]);
             if (t === 0) ctx.moveTo(px, py);
             else ctx.lineTo(px, py);
           }
@@ -1995,10 +2440,10 @@
           ctx.restore();
         }
 
-        const bx = tr.bbox[0] * w;
-        const by = tr.bbox[1] * h;
-        const bw = Math.max(4, (tr.bbox[2] - tr.bbox[0]) * w);
-        const bh = Math.max(4, (tr.bbox[3] - tr.bbox[1]) * h);
+        const bx = toX(tr.bbox[0]);
+        const by = toY(tr.bbox[1]);
+        const bw = Math.max(4, (tr.bbox[2] - tr.bbox[0]) * mr.w);
+        const bh = Math.max(4, (tr.bbox[3] - tr.bbox[1]) * mr.h);
 
         ctx.save();
         ctx.strokeStyle = color;
@@ -2030,10 +2475,10 @@
       }
 
       // 2. Draw virtual counting line (glow + dashed core)
-      const x1 = line.x1 * w;
-      const y1 = line.y1 * h;
-      const x2 = line.x2 * w;
-      const y2 = line.y2 * h;
+      const x1 = toX(line.x1);
+      const y1 = toY(line.y1);
+      const x2 = toX(line.x2);
+      const y2 = toY(line.y2);
       const nowMs = performance.now();
       const recentFlash = studio.flashes.some((f) => nowMs - f.createdAt < 350);
 
@@ -2121,8 +2566,8 @@
         aliveFlashes.push(f);
         const prog = age / 1050;
         const alpha = 1 - prog;
-        const fx = f.cx * w;
-        const fy = f.cy * h;
+        const fx = toX(f.cx);
+        const fy = toY(f.cy);
         const fColor = f.direction === "out" ? "#38bdf8" : "#34d399";
         const clsMeta = CLASS_META[f.objClass] || CLASS_META.car;
 
@@ -2168,9 +2613,12 @@
 
   function getCanvasNormPoint(event) {
     const rect = dom.canvas.getBoundingClientRect();
-    const x = clamp((event.clientX - rect.left) / Math.max(1, rect.width), 0.02, 0.98);
-    const y = clamp((event.clientY - rect.top) / Math.max(1, rect.height), 0.02, 0.98);
-    return { x, y, rect };
+    const mr = getMediaContentRect(rect.width, rect.height);
+    const localX = event.clientX - rect.left;
+    const localY = event.clientY - rect.top;
+    const x = clamp((localX - mr.x) / Math.max(1, mr.w), 0.02, 0.98);
+    const y = clamp((localY - mr.y) / Math.max(1, mr.h), 0.02, 0.98);
+    return { x, y, px: localX, py: localY, rect, mr };
   }
 
   function pointToSegmentDistPx(px, py, x1, y1, x2, y2) {
@@ -2186,14 +2634,12 @@
 
   function hitTestLine(event) {
     if (!studio.openCamId) return null;
-    const { x, y, rect } = getCanvasNormPoint(event);
+    const { px, py, mr } = getCanvasNormPoint(event);
     const cfg = getActiveConfig(studio.openCamId);
-    const px = x * rect.width;
-    const py = y * rect.height;
-    const ax = cfg.line.x1 * rect.width;
-    const ay = cfg.line.y1 * rect.height;
-    const bx = cfg.line.x2 * rect.width;
-    const by = cfg.line.y2 * rect.height;
+    const ax = mr.x + cfg.line.x1 * mr.w;
+    const ay = mr.y + cfg.line.y1 * mr.h;
+    const bx = mr.x + cfg.line.x2 * mr.w;
+    const by = mr.y + cfg.line.y2 * mr.h;
 
     const handleRadius = event.pointerType === "touch" ? 26 : 18;
     if (Math.hypot(px - ax, py - ay) <= handleRadius) return "a";
@@ -2334,8 +2780,12 @@
       if (cam && !cam.enabled && app.normalizeState(cam) === "off") {
         await app.toggleCamera(cam, true);
       }
+      if (!LocalOnnxRuntime.available) {
+        app.showToast("Loading YOLOv8n AI model (12 MB) — counting starts automatically when ready.", "info", 3500);
+      } else {
+        app.showToast("Browser YOLOv8n AI started — drag handles A / B to align line.", "success", 3000);
+      }
       startBrowserSession(camId);
-      app.showToast("Browser AI counter started — drag handles A / B to align line.", "success", 3200);
     }
   }
 
@@ -2383,7 +2833,7 @@
     const cfg = getActiveConfig(camId);
     cfg.count_vehicles = Boolean(dom.countVehicles && dom.countVehicles.checked);
     cfg.count_people = Boolean(dom.countPeople && dom.countPeople.checked);
-    cfg.confidence = clamp(Number(dom.confidence ? dom.confidence.value : 0.35) || 0.35, 0.15, 0.85);
+    cfg.confidence = clamp(Number(dom.confidence ? dom.confidence.value : 0.28) || 0.28, 0.15, 0.85);
     if (dom.confidenceVal) {
       dom.confidenceVal.textContent = cfg.confidence.toFixed(2);
     }
@@ -2452,8 +2902,11 @@
     app.showToast(`Exported CSV counts for ${camLabel}.`, "success", 2600);
   }
 
-  async function selectEngineMode(nextMode) {
+  async function selectEngineMode(nextMode, isUserAction = true) {
     const mode = nextMode === "backend" && isBackendSupported() ? "backend" : "browser";
+    if (isUserAction) {
+      studio.userSelectedEngine = true;
+    }
     if (studio.engineMode === mode) return;
     studio.engineMode = mode;
     syncEngineSelectorUI();
@@ -2464,6 +2917,9 @@
       stopBackendModalPolling();
       if (studio.openCamId) {
         syncControlsFromConfig(getActiveConfig(studio.openCamId));
+      }
+      if (!LocalOnnxRuntime.available && !LocalOnnxRuntime.loading) {
+        LocalOnnxRuntime.probeAndInit();
       }
     }
     renderAnalyticsDashboard();
@@ -2542,25 +2998,40 @@
 
     await fetchBackendStatus();
 
-    // Default engine: if backend is already actively running this camera, switch to backend automatically
+    // Default engine:
+    // 1. If backend is already actively counting this camera -> backend
+    // 2. In Local Mode when backend yolo_onnx is available -> default to Local 24/7 Backend AI
+    // 3. In Cloud Mode (or backend unsupported) -> Browser YOLOv8n AI
     const activeBackendSet = new Set(studio.backendStatus.active_cameras || []);
-    if (isBackendSupported() && activeBackendSet.has(camId)) {
-      studio.engineMode = "backend";
-    } else if (!isBackendSupported()) {
+    const backendYoloReady = Boolean(
+      studio.backendStatus.engines &&
+      studio.backendStatus.engines.yolo_onnx &&
+      studio.backendStatus.engines.yolo_onnx.available
+    );
+    if (!isBackendSupported()) {
       studio.engineMode = "browser";
+    } else if (activeBackendSet.has(camId)) {
+      studio.engineMode = "backend";
+    } else if (!studio.userSelectedEngine && backendYoloReady) {
+      studio.engineMode = "backend";
     }
 
     syncEngineSelectorUI();
     syncControlsFromConfig(getActiveConfig(camId));
-    updateModalFeedMedia(cam);
 
+    // Open modal FIRST so background dashboard grid streams pause and free all HTTP/1.1 MJPEG slots!
     app.openModal("analytics-modal");
+    updateModalFeedMedia(cam);
     startCanvasLoop();
 
     if (studio.engineMode === "backend" && isBackendSupported()) {
       startBackendModalPolling();
     } else {
       stopBackendModalPolling();
+      // Pre-warm same-origin YOLOv8n model as soon as Browser AI Studio opens
+      if (!LocalOnnxRuntime.available && !LocalOnnxRuntime.loading) {
+        LocalOnnxRuntime.probeAndInit();
+      }
     }
 
     renderAnalyticsDashboard();
@@ -2673,18 +3144,12 @@
       dom.canvas.addEventListener("pointercancel", handleCanvasPointerUp);
     }
 
-    // Fallback when direct video fails in modal on Cloud Mode -> proxy snapshot
+    // Fallback when proxied video fails in modal on Cloud Mode -> proxy snapshot
     if (dom.feedVideo) {
       dom.feedVideo.addEventListener("error", () => {
         if (!studio.openCamId || !isCloudMode()) return;
-        const cam = getCamera(studio.openCamId);
-        const app = appBridge();
-        if (cam && app && cam.snapshot_url) {
-          dom.feedVideo.hidden = true;
-          dom.feedImg.src = app.buildProxyImageUrl(cam.snapshot_url, Date.now());
-          dom.feedImg.hidden = false;
-          studio.lastCloudSnapPoll = Date.now();
-        }
+        if (!dom.feedVideo.getAttribute("src") && dom.feedVideo.hidden) return;
+        handleModalVideoFallback();
       });
     }
   }
@@ -2725,6 +3190,12 @@
     studio.initialized = true;
     cacheDom();
     bindEvents();
+    LocalOnnxRuntime.onStatusChange(() => {
+      syncEngineSelectorUI();
+      if (studio.openCamId && dom.modal && !dom.modal.hidden) {
+        renderAnalyticsDashboard();
+      }
+    });
     startBackgroundTimers();
   }
 

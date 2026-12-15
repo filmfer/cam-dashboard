@@ -27,6 +27,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 MODELS_DIR = BASE_DIR / "models"
+PUBLIC_MODELS_DIR = BASE_DIR / "public" / "models"
 
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
@@ -52,6 +53,8 @@ MAX_JSON_BODY_BYTES = 1024 * 1024  # 1 MiB
 
 # Pre-register MIME types cleanly for offline serving
 mimetypes.add_type("application/javascript; charset=utf-8", ".js")
+mimetypes.add_type("application/javascript; charset=utf-8", ".mjs")
+mimetypes.add_type("application/wasm", ".wasm")
 mimetypes.add_type("text/css; charset=utf-8", ".css")
 mimetypes.add_type("image/svg+xml", ".svg")
 
@@ -63,6 +66,7 @@ _ALLOWED_MODEL_EXTENSIONS: dict[str, str] = {
     ".onnx": "application/octet-stream",
     ".json": "application/json; charset=utf-8",
     ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
     ".wasm": "application/wasm",
 }
 
@@ -296,6 +300,7 @@ class CamDashboardServer(ThreadingHTTPServer):
         camera_manager: CameraManager,
         static_dir: Path = STATIC_DIR,
         models_dir: Path = MODELS_DIR,
+        public_models_dir: Path | None = None,
         discover_fn: Callable[..., list[dict[str, Any]] | dict[str, Any]] | None = None,
         public_search_fn: Callable[..., dict[str, Any]] | None = None,
         catalog_engine: Any = None,
@@ -307,6 +312,12 @@ class CamDashboardServer(ThreadingHTTPServer):
         self.camera_manager = camera_manager
         self.static_dir = Path(static_dir).resolve()
         self.models_dir = Path(models_dir).resolve()
+        if public_models_dir is not None:
+            self.public_models_dir = Path(public_models_dir).resolve()
+        elif self.models_dir == MODELS_DIR.resolve():
+            self.public_models_dir = PUBLIC_MODELS_DIR.resolve()
+        else:
+            self.public_models_dir = (self.models_dir.parent / "public" / "models").resolve()
         self.discover_fn = discover_fn or _default_discover_network
         self.public_search_fn = public_search_fn or _default_search_public_cameras
         self.catalog_engine = (
@@ -459,7 +470,7 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("JSON body must be an object.")
         return data
 
-    def _serve_static_file(self, rel_path: str) -> None:
+    def _serve_static_file(self, rel_path: str, head_only: bool = False) -> None:
         clean_rel = rel_path.lstrip("/")
         if not clean_rel:
             clean_rel = "index.html"
@@ -499,10 +510,14 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(content)))
         self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(content)
+        if not head_only:
+            try:
+                self.wfile.write(content)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
 
-    def _serve_model_file(self, raw_rel_path: str) -> None:
-        """Safely serve local ONNX/JSON model assets from `models/` without path traversal."""
+    def _serve_model_file(self, raw_rel_path: str, head_only: bool = False) -> None:
+        """Safely serve local ONNX/WASM/JS/JSON assets from `public/models/` and `models/`."""
         raw_tail = raw_rel_path or ""
         decoded = unquote(raw_tail)
         if (
@@ -525,24 +540,40 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
             self._send_error_json(
                 HTTPStatus.FORBIDDEN,
                 "forbidden",
-                "Only .onnx, .json, .js, and .wasm files may be served from /models/.",
+                "Only .onnx, .json, .js, .mjs, and .wasm files may be served from /models/.",
             )
             return
 
         models_root = Path(self.server.models_dir).resolve()
-        try:
-            candidate = models_root / decoded
-            target = candidate.resolve()
-        except OSError:
-            self._send_error_json(HTTPStatus.BAD_REQUEST, "invalid_path", "Invalid model path.")
-            return
+        explicit_public = getattr(self.server, "public_models_dir", None)
+        public_root = (
+            Path(explicit_public).resolve()
+            if explicit_public is not None
+            else (models_root.parent / "public" / "models").resolve()
+        )
+        candidate_roots: list[Path] = [models_root]
+        if public_root not in candidate_roots:
+            candidate_roots.append(public_root)
 
-        if not target.is_relative_to(models_root) or not target.is_file():
+        target: Path | None = None
+        for root in candidate_roots:
+            try:
+                cand = (root / decoded).resolve()
+            except OSError:
+                continue
+            if cand.is_relative_to(root) and cand.is_file():
+                target = cand
+                break
+
+        if target is None:
             self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Model asset not found: {decoded}")
             return
 
         try:
-            content = target.read_bytes()
+            content_len = target.stat().st_size
+            content = b"" if head_only else target.read_bytes()
+            if not head_only:
+                content_len = len(content)
         except OSError:
             self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "read_error", "Unable to read model asset.")
             return
@@ -550,20 +581,45 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
         self.send_response(HTTPStatus.OK)
         self._send_security_headers()
         self.send_header("Content-Type", ctype)
-        self.send_header("Cache-Control", "public, max-age=300")
-        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "public, max-age=86400")
+        self.send_header("Content-Length", str(content_len))
         self.send_header("Connection", "close")
         self.end_headers()
-        try:
-            self.wfile.write(content)
-        except (BrokenPipeError, ConnectionResetError, OSError):
-            pass
+        if not head_only:
+            try:
+                self.wfile.write(content)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
 
     # ---- HTTP Verb Dispatch ----
 
     def do_OPTIONS(self) -> None:
         self.send_response(HTTPStatus.NO_CONTENT)
-        self.send_header("Allow", "GET, POST, PUT, DELETE, OPTIONS")
+        self.send_header("Allow", "GET, HEAD, POST, PUT, DELETE, OPTIONS")
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+    def do_HEAD(self) -> None:
+        parsed = urlsplit(self.path)
+        path = parsed.path
+
+        if path in ("/", "/index.html"):
+            self._serve_static_file("index.html", head_only=True)
+            return
+        if path.startswith("/static/"):
+            self._serve_static_file(unquote(path[len("/static/"):]), head_only=True)
+            return
+        if path.startswith("/models/"):
+            self._serve_model_file(path[len("/models/"):], head_only=True)
+            return
+        if path in ("/styles.css", "/app.js", "/traffic_counter.js", "/hls.min.js", "/favicon.ico"):
+            self._serve_static_file(path.lstrip("/"), head_only=True)
+            return
+
+        status = HTTPStatus.OK if path in ("/api/health", "/api/analytics/status") else HTTPStatus.NOT_FOUND
+        self.send_response(status)
+        self._send_security_headers()
         self.send_header("Content-Length", "0")
         self.send_header("Connection", "close")
         self.end_headers()
@@ -583,7 +639,7 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
         if path.startswith("/models/"):
             self._serve_model_file(path[len("/models/"):])
             return
-        if path in ("/styles.css", "/app.js", "/traffic_counter.js", "/favicon.ico"):
+        if path in ("/styles.css", "/app.js", "/traffic_counter.js", "/hls.min.js", "/favicon.ico"):
             self._serve_static_file(path.lstrip("/"))
             return
 
@@ -1459,6 +1515,7 @@ def create_server(
     data_file: str | Path | None = None,
     static_dir: Path = STATIC_DIR,
     models_dir: Path = MODELS_DIR,
+    public_models_dir: Path | None = None,
     discover_fn: Callable[..., list[dict[str, Any]] | dict[str, Any]] | None = None,
     public_search_fn: Callable[..., dict[str, Any]] | None = None,
     catalog_engine: Any = None,
@@ -1478,6 +1535,7 @@ def create_server(
         camera_manager=manager,
         static_dir=static_dir,
         models_dir=models_dir,
+        public_models_dir=public_models_dir,
         discover_fn=discover_fn,
         public_search_fn=public_search_fn,
         catalog_engine=catalog_engine,

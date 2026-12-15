@@ -7,6 +7,8 @@
   const STORAGE_CLOUD_CAMERAS_KEY = "camguard_cloud_cameras_v1";
   const STORAGE_CLOUD_BANNER_KEY = "camguard_cloud_banner_dismissed";
   const CLOUD_MP4_REFRESH_MS = 60000;
+  const BLANK_GIF_DATA_URI = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+  const hlsInstances = new WeakMap();
 
   const ICONS = {
     power: `<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M10 3.2v6.2"/><path d="M6.3 5.7a6 6 0 1 0 7.4 0"/></svg>`,
@@ -47,6 +49,7 @@
     cloudFallbackIds: new Set(),
     cloudLastMp4Refresh: new Map(),
     cloudSeedInFlight: false,
+    gridStreamsPaused: false,
     filterStatus: "all",
     searchQuery: "",
     gridLayout: "2",
@@ -619,6 +622,23 @@
     return _cachedNativeHls;
   }
 
+  function browserSupportsHlsJs() {
+    return Boolean(window.Hls && typeof window.Hls.isSupported === "function" && window.Hls.isSupported());
+  }
+
+  function destroyHlsForVideo(videoEl) {
+    if (!videoEl) return;
+    const hls = hlsInstances.get(videoEl);
+    if (hls) {
+      try {
+        hls.destroy();
+      } catch {
+        // ignore
+      }
+      hlsInstances.delete(videoEl);
+    }
+  }
+
   function buildProxyImageUrl(rawUrl, cacheBust) {
     const base = `/api/proxy-image?url=${encodeURIComponent(String(rawUrl || "").trim())}`;
     return cacheBust !== undefined && cacheBust !== null ? `${base}&t=${encodeURIComponent(cacheBust)}` : base;
@@ -631,15 +651,30 @@
     return `${str}${sep}_cb=${encodeURIComponent(token)}`;
   }
 
+  function stopImageStream(imgEl) {
+    if (!imgEl) return;
+    if (imgEl.getAttribute("src")) {
+      imgEl.src = BLANK_GIF_DATA_URI;
+      imgEl.removeAttribute("src");
+    }
+    imgEl.hidden = true;
+  }
+
   function stopVideoElement(videoEl) {
     if (!videoEl) return;
+    destroyHlsForVideo(videoEl);
     try {
       videoEl.pause();
     } catch {
       // ignore
     }
-    if (videoEl.getAttribute("src")) {
+    if (videoEl.getAttribute("src") || videoEl.srcObject) {
       videoEl.removeAttribute("src");
+      try {
+        videoEl.srcObject = null;
+      } catch {
+        // ignore
+      }
       try {
         videoEl.load();
       } catch {
@@ -647,6 +682,59 @@
       }
     }
     videoEl.hidden = true;
+  }
+
+  function attachCloudVideo(videoEl, playback, token, onFatalError) {
+    if (!videoEl || !playback || !playback.url) return;
+    destroyHlsForVideo(videoEl);
+    // Never set crossOrigin on proxied/raw streams; same-origin /api/proxy-image avoids CORS blocks & canvas taint
+    videoEl.removeAttribute("crossorigin");
+    videoEl.muted = true;
+    videoEl.playsInline = true;
+    videoEl.autoplay = true;
+
+    if (playback.isHls) {
+      videoEl.loop = false;
+      const proxiedManifestUrl = buildProxyImageUrl(playback.url);
+      if (browserSupportsHlsJs()) {
+        const hls = new window.Hls({
+          enableWorker: true,
+          lowLatencyMode: false,
+          backBufferLength: 10,
+          maxBufferLength: 15,
+          liveSyncDurationCount: 2,
+          manifestLoadingMaxRetry: 2,
+          levelLoadingMaxRetry: 2,
+          fragLoadingMaxRetry: 2
+        });
+        hlsInstances.set(videoEl, hls);
+        let mediaRecoveries = 0;
+        hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+          videoEl.play().catch(() => {});
+        });
+        hls.on(window.Hls.Events.ERROR, (_event, data) => {
+          if (!data || !data.fatal) return;
+          if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveries < 2) {
+            mediaRecoveries += 1;
+            hls.recoverMediaError();
+            return;
+          }
+          destroyHlsForVideo(videoEl);
+          if (typeof onFatalError === "function") {
+            onFatalError(data);
+          }
+        });
+        hls.loadSource(proxiedManifestUrl);
+        hls.attachMedia(videoEl);
+      } else {
+        videoEl.src = proxiedManifestUrl;
+        videoEl.play().catch(() => {});
+      }
+    } else {
+      videoEl.loop = Boolean(playback.isMp4);
+      videoEl.src = buildProxyImageUrl(playback.url, token);
+      videoEl.play().catch(() => {});
+    }
   }
 
   function loadPreloadedImage(imgEl, url, onErrorCb) {
@@ -749,26 +837,24 @@
     const snapUrl = String(cam.snapshot_url || "").trim();
 
     if (state.cloudFallbackIds.has(cam.id) && snapUrl) {
-      return { mode: "snapshot", url: snapUrl, isMp4: false };
+      return { mode: "snapshot", url: snapUrl, isMp4: false, isHls: false };
     }
     if (st === "video" && streamUrl) {
-      return { mode: "video", url: streamUrl, isMp4: true };
+      return { mode: "video", url: streamUrl, isMp4: true, isHls: false };
     }
-    if (st === "hls") {
-      if (browserSupportsNativeHls() && streamUrl) {
-        return { mode: "video", url: streamUrl, isMp4: false };
+    if (st === "hls" && streamUrl) {
+      if (browserSupportsHlsJs() || browserSupportsNativeHls()) {
+        return { mode: "video", url: streamUrl, isMp4: false, isHls: true };
       }
       if (snapUrl) {
-        return { mode: "snapshot", url: snapUrl, isMp4: false };
+        return { mode: "snapshot", url: snapUrl, isMp4: false, isHls: false };
       }
-      if (streamUrl) {
-        return { mode: "video", url: streamUrl, isMp4: false };
-      }
+      return { mode: "video", url: streamUrl, isMp4: false, isHls: true };
     }
     if (st === "mjpeg" && streamUrl) {
-      return { mode: "mjpeg", url: streamUrl, isMp4: false };
+      return { mode: "mjpeg", url: streamUrl, isMp4: false, isHls: false };
     }
-    return { mode: "snapshot", url: snapUrl || streamUrl, isMp4: false };
+    return { mode: "snapshot", url: snapUrl || streamUrl, isMp4: false, isHls: false };
   }
 
   function activateCloudMode() {
@@ -872,6 +958,7 @@
   function tickCloudStreams() {
     if (!state.cloudMode || document.hidden) return;
     const now = Date.now();
+    const analyticsOpen = isModalOpen("analytics-modal");
 
     state.cameras.forEach((cam) => {
       if (!cam.enabled || normalizeState(cam) !== "live") return;
@@ -881,20 +968,22 @@
 
       if (playback.mode === "snapshot" && playback.url) {
         const proxied = buildProxyImageUrl(playback.url, now);
-        loadPreloadedImage(tile.els.img, proxied);
-        if (state.focusCamId === cam.id && dom.focusImg && !dom.focusImg.hidden) {
+        if (!state.gridStreamsPaused && tile.els.img && !tile.els.img.hidden) {
+          loadPreloadedImage(tile.els.img, proxied);
+        }
+        if (!analyticsOpen && state.focusCamId === cam.id && dom.focusImg && !dom.focusImg.hidden) {
           loadPreloadedImage(dom.focusImg, proxied);
         }
       } else if (playback.mode === "video" && playback.isMp4 && playback.url) {
         const lastRef = state.cloudLastMp4Refresh.get(cam.id) || 0;
         if (now - lastRef >= CLOUD_MP4_REFRESH_MS) {
           state.cloudLastMp4Refresh.set(cam.id, now);
-          const freshUrl = appendCacheBuster(playback.url, now);
-          if (tile.els.video && !tile.els.video.hidden) {
+          const freshUrl = buildProxyImageUrl(playback.url, now);
+          if (!state.gridStreamsPaused && tile.els.video && !tile.els.video.hidden) {
             tile.els.video.src = freshUrl;
             tile.els.video.play().catch(() => {});
           }
-          if (state.focusCamId === cam.id && dom.focusVideo && !dom.focusVideo.hidden) {
+          if (!analyticsOpen && state.focusCamId === cam.id && dom.focusVideo && !dom.focusVideo.hidden) {
             dom.focusVideo.src = freshUrl;
             dom.focusVideo.play().catch(() => {});
           }
@@ -1140,8 +1229,8 @@
     video.autoplay = true;
     video.loop = true;
     video.hidden = true;
-    video.addEventListener("error", () => {
-      if (!state.cloudMode || !video.getAttribute("src")) return;
+    const handleTileVideoFailure = () => {
+      if (!state.cloudMode) return;
       const latestCam = state.cameraMap.get(cam.id);
       const tile = state.tileMap.get(cam.id);
       if (!latestCam || !latestCam.enabled) return;
@@ -1158,13 +1247,18 @@
         }
       } else {
         latestCam.state = "error";
-        latestCam.error = "Browser could not play this stream directly. Safari plays HLS natively, or run ./start.sh locally with FFmpeg.";
+        latestCam.error = "Unable to play this stream in Cloud Mode. Try another camera or run ./start.sh locally with FFmpeg.";
         if (tile) {
           tile.streamKey = null;
           updateCameraTile(tile, latestCam);
         }
         renderSummary();
       }
+    };
+
+    video.addEventListener("error", () => {
+      if (!state.cloudMode || (!video.getAttribute("src") && !hlsInstances.has(video))) return;
+      handleTileVideoFailure();
     });
     video.addEventListener("ended", () => {
       if (!state.cloudMode || video.loop) return;
@@ -1174,7 +1268,7 @@
       if (playback.mode === "video" && playback.isMp4 && playback.url) {
         const now = Date.now();
         state.cloudLastMp4Refresh.set(cam.id, now);
-        video.src = appendCacheBuster(playback.url, now);
+        video.src = buildProxyImageUrl(playback.url, now);
         video.play().catch(() => {});
       }
     });
@@ -1348,6 +1442,7 @@
       streamKey: null,
       lastErrorPollKey: null,
       lastOverlaySignature: null,
+      onVideoFailure: handleTileVideoFailure,
       els: {
         img,
         video,
@@ -1421,21 +1516,25 @@
     }
 
     // Stream media management WITHOUT flickering or resetting live streams
-    if (state.cloudMode) {
+    // When #analytics-modal or #focus-modal is open, keep background dashboard grid streams paused
+    // to prevent HTTP/1.1 6-connection MJPEG starvation (Local Mode) and HLS/MP4 contention (Cloud Mode).
+    if (state.gridStreamsPaused) {
+      stopVideoElement(els.video);
+      if (tile.streamKey !== null || els.img.getAttribute("src")) {
+        tile.streamKey = null;
+        stopImageStream(els.img);
+      }
+      els.img.hidden = true;
+    } else if (state.cloudMode) {
       if (isStreaming) {
         const token = getStreamToken(cam.id);
         const playback = resolveCloudPlaybackMode(cam);
         if (playback.mode === "video" && playback.url) {
-          if (els.img.getAttribute("src")) els.img.removeAttribute("src");
-          els.img.hidden = true;
-          const nextKey = `cloud-video|${cam.id}|${playback.url}|${token}`;
+          stopImageStream(els.img);
+          const nextKey = `cloud-video|${cam.id}|${playback.isHls ? "hls" : "mp4"}|${playback.url}|${token}`;
           if (tile.streamKey !== nextKey) {
             tile.streamKey = nextKey;
-            els.video.loop = Boolean(playback.isMp4);
-            els.video.muted = true;
-            els.video.playsInline = true;
-            els.video.src = playback.isMp4 ? appendCacheBuster(playback.url, token) : playback.url;
-            els.video.play().catch(() => {});
+            attachCloudVideo(els.video, playback, token, tile.onVideoFailure);
             if (playback.isMp4) {
               state.cloudLastMp4Refresh.set(cam.id, Date.now());
             }
@@ -1462,7 +1561,7 @@
         stopVideoElement(els.video);
         if (tile.streamKey !== null) {
           tile.streamKey = null;
-          els.img.removeAttribute("src");
+          stopImageStream(els.img);
         }
         els.img.hidden = true;
       }
@@ -1479,7 +1578,7 @@
       stopVideoElement(els.video);
       if (tile.streamKey !== null) {
         tile.streamKey = null;
-        els.img.removeAttribute("src");
+        stopImageStream(els.img);
       }
       els.img.hidden = true;
     }
@@ -1701,7 +1800,7 @@
     for (const [id, tile] of state.tileMap.entries()) {
       if (!incomingIds.has(id)) {
         stopVideoElement(tile.els.video);
-        tile.els.img.removeAttribute("src");
+        stopImageStream(tile.els.img);
         tile.card.remove();
         state.tileMap.delete(id);
         state.streamTokens.delete(id);
@@ -2341,11 +2440,59 @@
 
   /* ---------------------------------- Modals ---------------------------------- */
 
+  function isModalOpen(modalId) {
+    const el = qs(modalId);
+    return Boolean(el && !el.hidden);
+  }
+
+  function syncBackgroundGridPause() {
+    const analyticsOpen = isModalOpen("analytics-modal");
+    const focusOpen = isModalOpen("focus-modal");
+    const shouldPauseGrid = analyticsOpen || focusOpen;
+
+    if (shouldPauseGrid) {
+      if (!state.gridStreamsPaused) {
+        state.gridStreamsPaused = true;
+        for (const tile of state.tileMap.values()) {
+          stopVideoElement(tile.els.video);
+          stopImageStream(tile.els.img);
+          tile.streamKey = null;
+        }
+      }
+      if (analyticsOpen && focusOpen) {
+        stopVideoElement(dom.focusVideo);
+        stopImageStream(dom.focusImg);
+        state.focusStreamKey = null;
+      }
+    } else if (state.gridStreamsPaused) {
+      state.gridStreamsPaused = false;
+      state.cameras.forEach((cam) => {
+        const tile = state.tileMap.get(cam.id);
+        if (!tile) return;
+        const norm = normalizeState(cam);
+        if (cam.enabled && (norm === "live" || norm === "connecting")) {
+          bumpStreamToken(cam.id);
+        }
+        tile.streamKey = null;
+        updateCameraTile(tile, cam);
+      });
+    }
+
+    if (!analyticsOpen && focusOpen && state.focusCamId && state.focusStreamKey === null) {
+      const focused = state.cameraMap.get(state.focusCamId);
+      if (focused) {
+        bumpStreamToken(focused.id);
+        updateFocusModal(focused);
+      }
+    }
+  }
+
   function openModal(modalId) {
     const el = qs(modalId);
     if (!el) return;
     el.hidden = false;
     document.body.style.overflow = "hidden";
+    syncBackgroundGridPause();
   }
 
   function closeModal(modalId) {
@@ -2357,8 +2504,7 @@
       state.focusCamId = null;
       state.focusStreamKey = null;
       stopVideoElement(dom.focusVideo);
-      dom.focusImg.removeAttribute("src");
-      dom.focusImg.hidden = true;
+      stopImageStream(dom.focusImg);
       if (document.fullscreenElement) {
         document.exitFullscreen().catch(() => {});
       }
@@ -2379,6 +2525,8 @@
         window.CamGuardAnalytics.onModalClosed();
       }
     }
+
+    syncBackgroundGridPause();
 
     const anyOpen = Array.from(document.querySelectorAll(".modal-backdrop")).some((m) => !m.hidden);
     if (!anyOpen) {
@@ -2668,13 +2816,31 @@
 
   /* --- Focus / Fullscreen Modal --- */
 
+  function handleFocusVideoFailure() {
+    if (!state.cloudMode || !state.focusCamId) return;
+    const focused = state.cameraMap.get(state.focusCamId);
+    if (!focused || !focused.enabled) return;
+    stopVideoElement(dom.focusVideo);
+    if (focused.snapshot_url && !state.cloudFallbackIds.has(focused.id)) {
+      state.cloudFallbackIds.add(focused.id);
+      state.focusStreamKey = null;
+      const tile = state.tileMap.get(focused.id);
+      if (tile) {
+        tile.streamKey = null;
+        updateCameraTile(tile, focused);
+      }
+      updateFocusModal(focused);
+    }
+  }
+
   function openFocusModal(camId) {
     const cam = state.cameraMap.get(camId);
     if (!cam) return;
     state.focusCamId = camId;
     state.focusStreamKey = null;
-    updateFocusModal(cam);
+    // Open modal first so background dashboard grid streams pause and free HTTP/1.1 slots
     openModal("focus-modal");
+    updateFocusModal(cam);
   }
 
   function updateFocusModal(cam) {
@@ -2725,21 +2891,20 @@
       dom.btnFocusCreds.hidden = Boolean(state.cloudMode);
     }
 
-    if (state.cloudMode) {
+    if (isModalOpen("analytics-modal")) {
+      stopVideoElement(dom.focusVideo);
+      stopImageStream(dom.focusImg);
+      state.focusStreamKey = null;
+    } else if (state.cloudMode) {
       if (isStreaming) {
         const token = getStreamToken(cam.id);
         const playback = resolveCloudPlaybackMode(cam);
         if (playback.mode === "video" && playback.url) {
-          if (dom.focusImg.getAttribute("src")) dom.focusImg.removeAttribute("src");
-          dom.focusImg.hidden = true;
-          const nextKey = `focus-video|${cam.id}|${playback.url}|${token}`;
+          stopImageStream(dom.focusImg);
+          const nextKey = `focus-video|${cam.id}|${playback.isHls ? "hls" : "mp4"}|${playback.url}|${token}`;
           if (state.focusStreamKey !== nextKey) {
             state.focusStreamKey = nextKey;
-            dom.focusVideo.loop = Boolean(playback.isMp4);
-            dom.focusVideo.muted = true;
-            dom.focusVideo.playsInline = true;
-            dom.focusVideo.src = playback.isMp4 ? appendCacheBuster(playback.url, token) : playback.url;
-            dom.focusVideo.play().catch(() => {});
+            attachCloudVideo(dom.focusVideo, playback, token, handleFocusVideoFailure);
           }
           dom.focusVideo.hidden = false;
         } else if (playback.mode === "mjpeg" && playback.url) {
@@ -2763,7 +2928,7 @@
         stopVideoElement(dom.focusVideo);
         if (state.focusStreamKey !== null) {
           state.focusStreamKey = null;
-          dom.focusImg.removeAttribute("src");
+          stopImageStream(dom.focusImg);
         }
         dom.focusImg.hidden = true;
       }
@@ -2773,14 +2938,14 @@
       const nextKey = `${cam.id}|${cam.stream_url || ""}|${token}`;
       if (state.focusStreamKey !== nextKey) {
         state.focusStreamKey = nextKey;
-        dom.focusImg.src = `/api/cameras/${encodeURIComponent(cam.id)}/stream?t=${encodeURIComponent(token)}`;
+        dom.focusImg.src = `/api/cameras/${encodeURIComponent(cam.id)}/stream?t=${encodeURIComponent(token)}&view=focus&ts=${Date.now()}`;
       }
       dom.focusImg.hidden = false;
     } else {
       stopVideoElement(dom.focusVideo);
       if (state.focusStreamKey !== null) {
         state.focusStreamKey = null;
-        dom.focusImg.removeAttribute("src");
+        stopImageStream(dom.focusImg);
       }
       dom.focusImg.hidden = true;
     }
@@ -3606,20 +3771,8 @@
     }
     if (dom.focusVideo) {
       dom.focusVideo.addEventListener("error", () => {
-        if (!state.cloudMode || !state.focusCamId || !dom.focusVideo.getAttribute("src")) return;
-        const focused = state.cameraMap.get(state.focusCamId);
-        if (!focused || !focused.enabled) return;
-        stopVideoElement(dom.focusVideo);
-        if (focused.snapshot_url && !state.cloudFallbackIds.has(focused.id)) {
-          state.cloudFallbackIds.add(focused.id);
-          state.focusStreamKey = null;
-          const tile = state.tileMap.get(focused.id);
-          if (tile) {
-            tile.streamKey = null;
-            updateCameraTile(tile, focused);
-          }
-          updateFocusModal(focused);
-        }
+        if (!state.cloudMode || !state.focusCamId || (!dom.focusVideo.getAttribute("src") && !hlsInstances.has(dom.focusVideo))) return;
+        handleFocusVideoFailure();
       });
     }
     dom.btnAddCamera.addEventListener("click", openAddModal);
@@ -3910,7 +4063,12 @@
     resolveCloudPlaybackMode,
     buildProxyImageUrl,
     appendCacheBuster,
+    attachCloudVideo,
+    stopVideoElement,
+    stopImageStream,
+    browserSupportsHlsJs,
     getStreamToken,
+    bumpStreamToken,
     apiRequest,
     showToast,
     openModal,

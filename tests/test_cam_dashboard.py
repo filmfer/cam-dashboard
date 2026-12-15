@@ -2899,9 +2899,12 @@ class TestVercelCloudModeAndSSRF(unittest.TestCase):
         self.assertIn(("/", "/api/index.py?__route=/"), rewrites)
         fn_cfg = vercel_cfg.get("functions", {}).get("api/index.py", {})
         self.assertGreaterEqual(fn_cfg.get("maxDuration", 0), 10)
-        self.assertIn("public_cameras.py", str(fn_cfg.get("includeFiles", "")))
-        self.assertIn("public_catalog_engine.py", str(fn_cfg.get("includeFiles", "")))
-        self.assertIn("static/**", str(fn_cfg.get("includeFiles", "")))
+        include_files = str(fn_cfg.get("includeFiles", ""))
+        self.assertIn("public_cameras.py", include_files)
+        self.assertIn("public_catalog_engine.py", include_files)
+        self.assertIn("static/**", include_files)
+        self.assertNotIn("public/models", include_files, "vercel.json must NOT bundle public/models/** into api/index.py")
+        self.assertNotIn("models/**", include_files, "vercel.json must NOT bundle models/** into api/index.py")
 
         # 2. requirements.txt has zero third-party packages
         req_lines = [
@@ -2962,6 +2965,7 @@ class _InProcessDashboardServer:
         catalog_engine: public_catalog_engine.PublicCatalogEngine,
         public_search_fn: object = None,
         models_dir: Path | None = None,
+        public_models_dir: Path | None = None,
         analytics_storage_obj: analytics_storage.AnalyticsStorage | None = None,
         analytics_manager_obj: traffic_analytics.AnalyticsManager | None = None,
     ) -> None:
@@ -2972,6 +2976,11 @@ class _InProcessDashboardServer:
             Path(models_dir).resolve()
             if models_dir is not None
             else (data_file.parent / "models").resolve()
+        )
+        self.public_models_dir = (
+            Path(public_models_dir).resolve()
+            if public_models_dir is not None
+            else (self.models_dir.parent / "public" / "models").resolve()
         )
         self.discover_fn = lambda subnet=None, timeout=1.0: {"cameras": [], "mobile_devices": []}
         self.public_search_fn = public_search_fn or server._default_search_public_cameras
@@ -3772,27 +3781,40 @@ class TestHybridTrafficAndPeopleCounter(unittest.TestCase):
         self.assertEqual([e["obj_class"] for e in ev_vo], ["car"])
         self.assertEqual([t["obj_class"] for t in tr_vo], ["car"])
 
-        # 4. refine_vehicle_class() across all 8 canonical classes + COCO subtype heuristics
+        # 4. Canonical 5-class taxonomy + refine_vehicle_class() normalization
+        self.assertEqual(
+            analytics_storage.ALL_CLASSES,
+            ("person", "car", "bus", "truck", "motorbike"),
+        )
+        self.assertEqual(
+            analytics_storage.VEHICLE_CLASSES,
+            ("car", "bus", "truck", "motorbike"),
+        )
+        self.assertEqual(
+            traffic_analytics.COCO_TRAFFIC_CLASS_MAP,
+            {0: "person", 2: "car", 3: "motorbike", 5: "bus", 7: "truck"},
+        )
+        self.assertNotIn(1, traffic_analytics.COCO_TRAFFIC_CLASS_MAP, "COCO bicycle (1) must be excluded")
+
         refine = traffic_analytics.refine_vehicle_class
         self.assertEqual(refine("person", (0.1, 0.1, 0.15, 0.3)), "person")
-        self.assertEqual(refine("suv", (0.1, 0.1, 0.25, 0.22)), "suv")
-        self.assertEqual(refine("pickup", (0.1, 0.1, 0.25, 0.22)), "pickup")
+        self.assertEqual(refine("car", (0.1, 0.1, 0.25, 0.22)), "car")
+        self.assertEqual(refine("suv", (0.1, 0.1, 0.25, 0.22)), "car")
+        self.assertEqual(refine("pickup", (0.1, 0.1, 0.25, 0.22)), "car")
+        self.assertEqual(refine("van", (0.1, 0.1, 0.25, 0.22)), "car")
         self.assertEqual(refine("truck", (0.1, 0.1, 0.4, 0.35)), "truck")
         self.assertEqual(refine("bus", (0.1, 0.1, 0.5, 0.35)), "bus")
         self.assertEqual(refine("motorcycle", (0.1, 0.1, 0.2, 0.2)), "motorbike")
         self.assertEqual(refine("motorbike", (0.1, 0.1, 0.2, 0.2)), "motorbike")
-        self.assertEqual(refine("bicycle", (0.1, 0.1, 0.18, 0.2)), "bicycle")
-        # COCO "car" with estimate_subtypes=True:
-        # - compact/sedan aspect (~1.75) -> "car"
-        self.assertEqual(refine("car", (0.10, 0.20, 0.24, 0.28), estimate_subtypes=True), "car")
-        # - tall boxy medium-large (aspect ~1.15, area ~0.025) -> "suv"
-        self.assertEqual(refine("car", (0.10, 0.20, 0.27, 0.35), estimate_subtypes=True), "suv")
-        # - elongated tall-bed (aspect ~2.4, h=0.09, area ~0.0194) -> "pickup"
-        self.assertEqual(refine("car", (0.10, 0.20, 0.316, 0.29), estimate_subtypes=True), "pickup")
-        # - estimate_subtypes=False preserves "car" directly
-        self.assertEqual(refine("car", (0.10, 0.20, 0.27, 0.35), estimate_subtypes=False), "car")
-        # - unrelated class returns ""
+        self.assertEqual(refine("scooter", (0.1, 0.1, 0.2, 0.2)), "motorbike")
+        self.assertEqual(refine("moped", (0.1, 0.1, 0.2, 0.2)), "motorbike")
+        # Bicycle and unrelated classes are excluded in 5-class taxonomy
+        self.assertEqual(refine("bicycle", (0.1, 0.1, 0.18, 0.2)), "")
         self.assertEqual(refine("potted_plant", (0.1, 0.1, 0.2, 0.2)), "")
+        # estimate_subtypes kwarg retained for backwards compatibility, never splits cars into SUV/pickup
+        self.assertEqual(refine("car", (0.10, 0.20, 0.27, 0.35), estimate_subtypes=True), "car")
+        self.assertEqual(refine("car", (0.10, 0.20, 0.316, 0.29), estimate_subtypes=True), "car")
+        self.assertEqual(refine("car", (0.10, 0.20, 0.27, 0.35), estimate_subtypes=False), "car")
 
     def test_analytics_storage_sqlite_perms_exact_rolling_windows_reset_and_24h_prune(self) -> None:
         store = analytics_storage.AnalyticsStorage(db_file=self.db_file)
@@ -3801,6 +3823,15 @@ class TestHybridTrafficAndPeopleCounter(unittest.TestCase):
             self.assertFalse(store.is_memory)
             self.assertEqual(stat.S_IMODE(os.stat(self.data_dir).st_mode), 0o700)
             self.assertEqual(stat.S_IMODE(os.stat(self.db_file).st_mode), 0o600)
+
+            # Verify 5-class synonym normalization & bicycle rejection
+            self.assertEqual(analytics_storage.normalize_obj_class("suv"), "car")
+            self.assertEqual(analytics_storage.normalize_obj_class("pickup"), "car")
+            self.assertEqual(analytics_storage.normalize_obj_class("van"), "car")
+            self.assertEqual(analytics_storage.normalize_obj_class("motorcycle"), "motorbike")
+            self.assertEqual(analytics_storage.normalize_obj_class("scooter"), "motorbike")
+            with self.assertRaises(ValueError):
+                analytics_storage.normalize_obj_class("bicycle")
 
             now = 1_760_000_000.0
             # Controlled timestamps across rolling windows:
@@ -3812,13 +3843,13 @@ class TestHybridTrafficAndPeopleCounter(unittest.TestCase):
             events = [
                 (-30, "in", "person"),
                 (-30, "out", "car"),
-                (-300, "in", "suv"),
-                (-300, "in", "pickup"),
+                (-300, "in", "suv"),      # normalizes to car
+                (-300, "in", "pickup"),   # normalizes to car
                 (-1200, "out", "truck"),
-                (-1200, "in", "bicycle"),
+                (-1200, "in", "motorbike"),
                 (-2700, "out", "bus"),
-                (-2700, "in", "motorbike"),
-                (-5400, "in", "car"),  # -90m: must NOT appear in 1m/15m/30m/1h
+                (-2700, "in", "motorcycle"),  # normalizes to motorbike
+                (-5400, "in", "car"),     # -90m: must NOT appear in 1m/15m/30m/1h
             ]
             for idx, (offset_s, direction, cls_name) in enumerate(events, start=1):
                 store.record_crossing(
@@ -3840,27 +3871,26 @@ class TestHybridTrafficAndPeopleCounter(unittest.TestCase):
             self.assertEqual((w1["in"], w1["out"], w1["total"]), (1, 1, 2))
             self.assertEqual(w1["people"], {"in": 1, "out": 0, "total": 1})
             self.assertEqual(w1["vehicles"], {"in": 0, "out": 1, "total": 1})
-            self.assertEqual(set(w1["by_type"].keys()), set(analytics_storage.ALL_CLASSES))
+            self.assertEqual(set(w1["by_type"].keys()), {"person", "car", "bus", "truck", "motorbike"})
             self.assertEqual(w1["by_type"]["person"], {"in": 1, "out": 0, "total": 1})
             self.assertEqual(w1["by_type"]["car"], {"in": 0, "out": 1, "total": 1})
-            self.assertEqual(w1["by_type"]["suv"], {"in": 0, "out": 0, "total": 0})
+            self.assertEqual(w1["by_type"]["bus"], {"in": 0, "out": 0, "total": 0})
 
-            # 15m bucket: + suv(in), pickup(in) -> in=3, out=1, total=4; people=(1,0,1), vehicles=(2,1,3)
+            # 15m bucket: + 2x car(in) -> in=3, out=1, total=4; people=(1,0,1), vehicles=(2,1,3)
             w15 = win["15m"]
             self.assertEqual((w15["in"], w15["out"], w15["total"]), (3, 1, 4))
             self.assertEqual(w15["people"], {"in": 1, "out": 0, "total": 1})
             self.assertEqual(w15["vehicles"], {"in": 2, "out": 1, "total": 3})
-            self.assertEqual(w15["by_type"]["suv"], {"in": 1, "out": 0, "total": 1})
-            self.assertEqual(w15["by_type"]["pickup"], {"in": 1, "out": 0, "total": 1})
+            self.assertEqual(w15["by_type"]["car"], {"in": 2, "out": 1, "total": 3})
             self.assertEqual(w15["by_type"]["truck"], {"in": 0, "out": 0, "total": 0})
 
-            # 30m bucket: + truck(out), bicycle(in) -> in=4, out=2, total=6; vehicles=(3,2,5)
+            # 30m bucket: + truck(out), motorbike(in) -> in=4, out=2, total=6; vehicles=(3,2,5)
             w30 = win["30m"]
             self.assertEqual((w30["in"], w30["out"], w30["total"]), (4, 2, 6))
             self.assertEqual(w30["people"], {"in": 1, "out": 0, "total": 1})
             self.assertEqual(w30["vehicles"], {"in": 3, "out": 2, "total": 5})
             self.assertEqual(w30["by_type"]["truck"], {"in": 0, "out": 1, "total": 1})
-            self.assertEqual(w30["by_type"]["bicycle"], {"in": 1, "out": 0, "total": 1})
+            self.assertEqual(w30["by_type"]["motorbike"], {"in": 1, "out": 0, "total": 1})
             self.assertEqual(w30["by_type"]["bus"], {"in": 0, "out": 0, "total": 0})
 
             # 1h bucket: + bus(out), motorbike(in) -> in=5, out=3, total=8 (-90m car excluded!)
@@ -3869,8 +3899,8 @@ class TestHybridTrafficAndPeopleCounter(unittest.TestCase):
             self.assertEqual(w1h["people"], {"in": 1, "out": 0, "total": 1})
             self.assertEqual(w1h["vehicles"], {"in": 4, "out": 3, "total": 7})
             self.assertEqual(w1h["by_type"]["bus"], {"in": 0, "out": 1, "total": 1})
-            self.assertEqual(w1h["by_type"]["motorbike"], {"in": 1, "out": 0, "total": 1})
-            self.assertEqual(w1h["by_type"]["car"], {"in": 0, "out": 1, "total": 1})
+            self.assertEqual(w1h["by_type"]["motorbike"], {"in": 2, "out": 0, "total": 2})
+            self.assertEqual(w1h["by_type"]["car"], {"in": 2, "out": 1, "total": 3})
 
             # 2. Config persistence
             saved_cfg = store.save_config(
@@ -4007,6 +4037,15 @@ class TestHybridTrafficAndPeopleCounter(unittest.TestCase):
             self.assertEqual(snap["windows"]["1m"]["vehicles"]["in"], 1)
             self.assertEqual(snap["windows"]["1m"]["by_type"]["car"]["in"], 1)
             self.assertEqual(len(snap["active_tracks"]), 1)
+            self.assertEqual(
+                snap["in_frame"],
+                {
+                    "total": 1,
+                    "vehicles": 1,
+                    "people": 0,
+                    "by_type": {"person": 0, "car": 1, "bus": 0, "truck": 0, "motorbike": 0},
+                },
+            )
 
             # 3. PUT /api/cameras/{id}/analytics/line updates line & invert_direction
             status, _, raw = _invoke_server_handler(
@@ -4068,22 +4107,27 @@ class TestHybridTrafficAndPeopleCounter(unittest.TestCase):
         cloud_api = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cloud_api)
 
-        # 1. GET /api/analytics/status -> Cloud Mode payload
+        # 1. GET /api/analytics/status -> Cloud Mode payload with 5 canonical classes
         status, _, raw = _invoke_vercel_handler(cloud_api.handler, "GET", "/api/analytics/status")
         self.assertEqual(status, 200)
         payload = json.loads(raw)
         self.assertEqual(payload["mode"], "cloud")
         self.assertFalse(payload["backend_supported"])
         self.assertTrue(payload["browser_ai_supported"])
-        self.assertEqual(payload["classes"], list(analytics_storage.ALL_CLASSES))
+        self.assertEqual(payload["classes"], ["person", "car", "bus", "truck", "motorbike"])
         self.assertEqual(payload["engines"]["active_default"], "browser_ai")
         self.assertIn("Browser AI", payload["message"])
 
-        # 2. GET /static/traffic_counter.js served cleanly on Vercel
+        # 2. GET /static/traffic_counter.js and /static/hls.min.js served cleanly on Vercel
         status, hdrs, raw = _invoke_vercel_handler(cloud_api.handler, "GET", "/static/traffic_counter.js")
         self.assertEqual(status, 200)
         self.assertIn("javascript", hdrs.get("content-type", ""))
         self.assertIn(b"LineCrossingTracker", raw)
+
+        status, hdrs, raw = _invoke_vercel_handler(cloud_api.handler, "GET", "/static/hls.min.js")
+        self.assertEqual(status, 200)
+        self.assertIn("javascript", hdrs.get("content-type", ""))
+        self.assertGreater(len(raw), 10000)
 
         # 3. Server-side analytics endpoints return 501 cloud_mode on Vercel
         for method, route in (
@@ -4095,12 +4139,414 @@ class TestHybridTrafficAndPeopleCounter(unittest.TestCase):
             self.assertEqual(status, 501, f"{method} {route} must return 501 in Cloud Mode")
             self.assertEqual(json.loads(raw)["error"], "cloud_mode")
 
-        # 4. Verify .gitignore ignores data/ and models/*.onnx and optional AI files exist
+        # 4. vercel.json serves /models/ with cache/WASM/MJS headers without bundling public/models into api/index.py
+        vercel_cfg = json.loads((CAM_DASHBOARD_DIR / "vercel.json").read_text(encoding="utf-8"))
+        inc_files = str(vercel_cfg.get("functions", {}).get("api/index.py", {}).get("includeFiles", ""))
+        self.assertNotIn("public/models", inc_files)
+        self.assertNotIn("models/**", inc_files)
+        header_sources = {h["source"]: {e["key"].lower(): e["value"] for e in h.get("headers", [])} for h in vercel_cfg.get("headers", [])}
+        self.assertIn("/models/(.*)", header_sources)
+        self.assertIn("max-age=", header_sources["/models/(.*)"].get("cache-control", ""))
+
+        # 5. Verify .gitignore ignores data/ and models/*.onnx and optional AI files exist
         gitignore = (CAM_DASHBOARD_DIR / ".gitignore").read_text(encoding="utf-8")
         self.assertIn("data/", gitignore)
         self.assertIn("models/*.onnx", gitignore)
         self.assertTrue((CAM_DASHBOARD_DIR / "requirements-ai.txt").is_file())
         self.assertTrue((CAM_DASHBOARD_DIR / "setup_ai.sh").is_file())
+
+    def test_proxy_hls_playlist_rewriting_segments_and_ssrf_enforcement(self) -> None:
+        import importlib.util
+        from urllib.parse import quote
+
+        api_path = CAM_DASHBOARD_DIR / "api" / "index.py"
+        spec = importlib.util.spec_from_file_location("camguard_vercel_api_hls_test", api_path)
+        assert spec is not None and spec.loader is not None
+        cloud_api = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cloud_api)
+
+        h_cls = cloud_api.handler
+        public_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+
+        class _FakeResp:
+            def __init__(self, status: int, headers: dict[str, str], payload: bytes) -> None:
+                self.status = status
+                self._headers = {k.lower(): v for k, v in headers.items()}
+                self._payload = payload
+                self._offset = 0
+
+            def getheader(self, name: str, default: str | None = None) -> str | None:
+                return self._headers.get(name.lower(), default)
+
+            def read(self, amt: int = -1) -> bytes:
+                if amt < 0:
+                    out = self._payload[self._offset :]
+                    self._offset = len(self._payload)
+                    return out
+                out = self._payload[self._offset : self._offset + amt]
+                self._offset += len(out)
+                return out
+
+        def _make_conn_factory(responses: list[_FakeResp]):
+            idx = {"n": 0}
+
+            class _FakeConn:
+                def __init__(self, *args: object, **kwargs: object) -> None:
+                    pass
+
+                def request(self, method: str, target: str, headers: dict[str, str] | None = None) -> None:
+                    pass
+
+                def getresponse(self) -> _FakeResp:
+                    r = responses[min(idx["n"], len(responses) - 1)]
+                    idx["n"] += 1
+                    return r
+
+                def close(self) -> None:
+                    return
+
+            return _FakeConn
+
+        # 1. HLS .m3u8 playlist rewriting (relative .ts/.m4s, root-relative, absolute, variant, URI="...", and SSRF segment trap)
+        sample_m3u8 = (
+            "#EXTM3U\n"
+            "#EXT-X-VERSION:7\n"
+            '#EXT-X-MAP:URI="init.mp4",BYTERANGE="720@0"\n'
+            '#EXT-X-KEY:METHOD=AES-128,URI="https://keys.example.com/k.key"\n'
+            "#EXTINF:4.0,\n"
+            "seg001.ts\n"
+            "#EXTINF:4.0,\n"
+            "../chunks/seg002.m4s\n"
+            "#EXTINF:4.0,\n"
+            "https://cdn.example.com/live/seg003.ts\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=1200000\n"
+            "720p/playlist.m3u8\n"
+            "#EXTINF:4.0,\n"
+            "http://127.0.0.1/internal.ts\n"
+        )
+        base_playlist_url = "https://hls.example.com/cams/cam1/index.m3u8"
+        factory = _make_conn_factory(
+            [_FakeResp(200, {"Content-Type": "application/vnd.apple.mpegurl"}, sample_m3u8.encode("utf-8"))]
+        )
+        with (
+            mock.patch.object(socket, "getaddrinfo", return_value=public_dns),
+            mock.patch.object(cloud_api, "_PinnedHTTPSConnection", factory),
+        ):
+            status, hdrs, raw = _invoke_vercel_handler(
+                h_cls, "GET", f"/api/proxy-image?url={quote(base_playlist_url, safe='')}"
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(hdrs.get("content-type"), "application/vnd.apple.mpegurl")
+        self.assertEqual(hdrs.get("cache-control"), "no-store")
+        self.assertEqual(hdrs.get("access-control-allow-origin"), "*")
+        self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+        self.assertIn("sandbox", hdrs.get("content-security-policy", ""))
+
+        rewritten_lines = raw.decode("utf-8").splitlines()
+        expected_map = f'/api/proxy-image?url={quote("https://hls.example.com/cams/cam1/init.mp4", safe="")}'
+        expected_key = f'/api/proxy-image?url={quote("https://keys.example.com/k.key", safe="")}'
+        expected_seg1 = f'/api/proxy-image?url={quote("https://hls.example.com/cams/cam1/seg001.ts", safe="")}'
+        expected_seg2 = f'/api/proxy-image?url={quote("https://hls.example.com/cams/chunks/seg002.m4s", safe="")}'
+        expected_seg3 = f'/api/proxy-image?url={quote("https://cdn.example.com/live/seg003.ts", safe="")}'
+        expected_var = f'/api/proxy-image?url={quote("https://hls.example.com/cams/cam1/720p/playlist.m3u8", safe="")}'
+        expected_ssrf_seg = f'/api/proxy-image?url={quote("http://127.0.0.1/internal.ts", safe="")}'
+
+        self.assertIn(f'#EXT-X-MAP:URI="{expected_map}",BYTERANGE="720@0"', rewritten_lines)
+        self.assertIn(f'#EXT-X-KEY:METHOD=AES-128,URI="{expected_key}"', rewritten_lines)
+        self.assertIn(expected_seg1, rewritten_lines)
+        self.assertIn(expected_seg2, rewritten_lines)
+        self.assertIn(expected_seg3, rewritten_lines)
+        self.assertIn(expected_var, rewritten_lines)
+        self.assertIn(expected_ssrf_seg, rewritten_lines)
+
+        # 2. Fetching the rewritten loopback/private/metadata .ts/.m3u8 URL MUST be rejected with 403/400 and ZERO connections
+        with (
+            mock.patch.object(http.client, "HTTPConnection", side_effect=AssertionError("Must not connect")),
+            mock.patch.object(cloud_api, "_PinnedHTTPSConnection", side_effect=AssertionError("Must not connect")),
+        ):
+            for ssrf_target in (
+                expected_ssrf_seg,
+                f'/api/proxy-image?url={quote("http://192.168.1.10/live.m3u8", safe="")}',
+                f'/api/proxy-image?url={quote("http://169.254.169.254/latest/meta-data/seg.ts", safe="")}',
+                f'/api/proxy-image?url={quote("http://[::1]/seg.m4s", safe="")}',
+            ):
+                st_code, _, err_body = _invoke_vercel_handler(h_cls, "GET", ssrf_target)
+                self.assertEqual(st_code, 403, f"SSRF segment/playlist {ssrf_target} must be blocked with 403")
+                self.assertIn(json.loads(err_body)["error"], ("blocked_ip", "blocked_host"))
+
+            for bad_scheme in ("file:///etc/passwd.m3u8", "ftp://example.com/seg.ts"):
+                st_code, _, _ = _invoke_vercel_handler(
+                    h_cls, "GET", f"/api/proxy-image?url={quote(bad_scheme, safe='')}"
+                )
+                self.assertEqual(st_code, 400)
+
+        # 3. Allowed segment MIME types (.ts video/mp2t, .m4s video/iso.segment, .mp4 Range 206) & disallowed octet-stream/HTML/SVG
+        for seg_url, seg_ctype in (
+            ("https://hls.example.com/seg001.ts", "video/mp2t"),
+            ("https://hls.example.com/seg002.m4s", "video/iso.segment"),
+            ("https://hls.example.com/seg003.ts", "application/octet-stream"),
+        ):
+            seg_bytes = b"\x47\x40\x11\x10" * 32
+            with (
+                mock.patch.object(socket, "getaddrinfo", return_value=public_dns),
+                mock.patch.object(
+                    cloud_api,
+                    "_PinnedHTTPSConnection",
+                    _make_conn_factory([_FakeResp(200, {"Content-Type": seg_ctype}, seg_bytes)]),
+                ),
+            ):
+                st_code, seg_hdrs, seg_body = _invoke_vercel_handler(
+                    h_cls, "GET", f"/api/proxy-image?url={quote(seg_url, safe='')}"
+                )
+            self.assertEqual(st_code, 200)
+            self.assertEqual(seg_hdrs.get("content-type"), seg_ctype)
+            self.assertEqual(seg_body, seg_bytes)
+
+        # MP4 byte-range 206 support
+        mp4_bytes = b"0123456789ABCDEF"
+        with (
+            mock.patch.object(socket, "getaddrinfo", return_value=public_dns),
+            mock.patch.object(
+                cloud_api,
+                "_PinnedHTTPSConnection",
+                _make_conn_factory([_FakeResp(200, {"Content-Type": "video/mp4"}, mp4_bytes)]),
+            ),
+        ):
+            st_code, r_hdrs, r_body = _invoke_vercel_handler(
+                h_cls,
+                "GET",
+                f"/api/proxy-image?url={quote('https://cdn.example.com/cam.mp4', safe='')}",
+                headers={"Range": "bytes=2-5"},
+            )
+        self.assertEqual(st_code, 206)
+        self.assertEqual(r_body, b"2345")
+        self.assertEqual(r_hdrs.get("content-range"), "bytes 2-5/16")
+
+        # Non-media application/octet-stream, fake non-#EXTM3U .m3u8, text/html, and image/svg+xml -> 403
+        for bad_url, bad_ctype, bad_body in (
+            ("https://cdn.example.com/malware.bin", "application/octet-stream", b"MZ\x90\x00"),
+            ("https://cdn.example.com/fake.m3u8", "application/octet-stream", b"<html>not a playlist</html>"),
+            ("https://cdn.example.com/live.m3u8", "text/html", b"<html>xss</html>"),
+            ("https://cdn.example.com/icon.svg", "image/svg+xml", b"<svg onload=alert(1)/>"),
+        ):
+            with (
+                mock.patch.object(socket, "getaddrinfo", return_value=public_dns),
+                mock.patch.object(
+                    cloud_api,
+                    "_PinnedHTTPSConnection",
+                    _make_conn_factory([_FakeResp(200, {"Content-Type": bad_ctype}, bad_body)]),
+                ),
+            ):
+                st_code, _, err_raw = _invoke_vercel_handler(
+                    h_cls, "GET", f"/api/proxy-image?url={quote(bad_url, safe='')}"
+                )
+            self.assertEqual(st_code, 403, f"Expected 403 for {bad_url} ({bad_ctype})")
+            self.assertEqual(json.loads(err_raw)["error"], "disallowed_content_type")
+
+        # 4. 5 MiB cap enforced on HLS segments and post-rewrite playlist expansion
+        oversize_seg = b"\x47" * (cloud_api.MAX_PROXY_BYTES + 16)
+        with (
+            mock.patch.object(socket, "getaddrinfo", return_value=public_dns),
+            mock.patch.object(
+                cloud_api,
+                "_PinnedHTTPSConnection",
+                _make_conn_factory([_FakeResp(200, {"Content-Type": "video/mp2t"}, oversize_seg)]),
+            ),
+        ):
+            st_code, _, err_raw = _invoke_vercel_handler(
+                h_cls, "GET", f"/api/proxy-image?url={quote('https://hls.example.com/huge.ts', safe='')}"
+            )
+        self.assertEqual(st_code, 413)
+        self.assertEqual(json.loads(err_raw)["error"], "payload_too_large")
+
+    def test_yolo_onnx_letterbox_unletterbox_stopped_in_frame_and_fast_velocity_tracker(self) -> None:
+        # 1. Exact aspect-preserving letterbox + un-letterbox coordinate math for [1, 3, 480, 640]
+        # 16:9 1920x1080 -> 640x480: scale=1/3, new_w=640, new_h=360, pad_x=0, pad_y=60
+        scale, new_w, new_h, pad_x, pad_y = traffic_analytics.compute_letterbox(1920, 1080, 640, 480)
+        self.assertAlmostEqual(scale, 640.0 / 1920.0, places=6)
+        self.assertEqual((new_w, new_h, pad_x, pad_y), (640, 360, 0, 60))
+
+        # Normalized box [0.20, 0.25, 0.50, 0.75] in 1920x1080 -> letterbox pixels:
+        # x: 0.20*640=128 .. 0.50*640=320 (cx=224, bw=192)
+        # y: 60 + 0.25*360=150 .. 60 + 0.75*360=330 (cy=240, bh=180)
+        x1, y1, x2, y2 = traffic_analytics.unletterbox_xywh_to_norm_xyxy(
+            224.0, 240.0, 192.0, 180.0, 1920, 1080, scale, pad_x, pad_y
+        )
+        self.assertAlmostEqual(x1, 0.20, places=5)
+        self.assertAlmostEqual(y1, 0.25, places=5)
+        self.assertAlmostEqual(x2, 0.50, places=5)
+        self.assertAlmostEqual(y2, 0.75, places=5)
+
+        # Portrait 9:16 720x1280 -> 640x480: scale=480/1280=0.375, new_w=270, new_h=480, pad_x=185, pad_y=0
+        p_scale, p_nw, p_nh, p_px, p_py = traffic_analytics.compute_letterbox(720, 1280, 640, 480)
+        self.assertEqual((p_nw, p_nh, p_px, p_py), (270, 480, 185, 0))
+        px1, py1, px2, py2 = traffic_analytics.unletterbox_xywh_to_norm_xyxy(
+            185.0 + 135.0, 240.0, 135.0, 240.0, 720, 1280, p_scale, p_px, p_py
+        )
+        self.assertAlmostEqual(px1, 0.25, places=5)
+        self.assertAlmostEqual(py1, 0.25, places=5)
+        self.assertAlmostEqual(px2, 0.75, places=5)
+        self.assertAlmostEqual(py2, 0.75, places=5)
+
+        # 2. YoloOnnxDetector dynamic [1, 3, 480, 640] input shape parsing & model discovery in public/models/
+        pub_models = self.tmp_root / "public" / "models"
+        pub_models.mkdir(parents=True, exist_ok=True)
+        fake_onnx = pub_models / "yolov8n.onnx"
+        fake_onnx.write_bytes(b"fake-onnx")
+        found_onnx, _ = traffic_analytics._discover_model_files(self.tmp_root / "models")
+        self.assertEqual([p.resolve() for p in found_onnx], [fake_onnx.resolve()])
+
+        class _FakeInput:
+            name = "images"
+            shape = [1, 3, 480, 640]
+
+        class _FakeSession:
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                pass
+
+            def get_inputs(self) -> list[_FakeInput]:
+                return [_FakeInput()]
+
+        class _FakeOrt:
+            class SessionOptions:
+                log_severity_level = 3
+
+            InferenceSession = _FakeSession
+
+        with (
+            mock.patch.object(traffic_analytics, "_ort", _FakeOrt()),
+            mock.patch.object(traffic_analytics, "_np", object()),
+            mock.patch.object(traffic_analytics, "_PILImage", object()),
+        ):
+            det = traffic_analytics.YoloOnnxDetector(fake_onnx)
+            self.assertEqual((det.input_h, det.input_w), (480, 640))
+            self.assertEqual(det.class_names, traffic_analytics.COCO_TRAFFIC_CLASS_MAP)
+
+        # 3. Fast highway traffic velocity-predicted tracking across the counting line (including 1-frame occlusion)
+        line = {"x1": 0.10, "y1": 0.55, "x2": 0.90, "y2": 0.55}
+        fast_tracker = traffic_analytics.LineCrossingTracker(line=line, invert_direction=False)
+        self.assertGreaterEqual(fast_tracker.max_centroid_dist, 0.24)
+        self.assertGreaterEqual(fast_tracker.max_missed, 12)
+
+        # Fast car moving downward at +0.18/frame: y=0.14 -> 0.32 -> (missed 1 frame) -> 0.68 (velocity predicts 0.32 + 2*0.18 = 0.68!)
+        ev1, tr1 = fast_tracker.update([{"obj_class": "car", "confidence": 0.89, "bbox": [0.40, 0.10, 0.52, 0.18]}])
+        self.assertEqual(ev1, [])
+        fast_tid = tr1[0]["id"]
+
+        ev2, tr2 = fast_tracker.update([{"obj_class": "car", "confidence": 0.91, "bbox": [0.40, 0.28, 0.52, 0.36]}])
+        self.assertEqual(ev2, [])
+        self.assertEqual(tr2[0]["id"], fast_tid)
+        self.assertGreater(tr2[0]["vy"], 0.10)
+
+        # 1-frame occlusion (0 detections): track stays alive in memory (not dropped)
+        ev_miss, _ = fast_tracker.update([])
+        self.assertEqual(ev_miss, [])
+
+        # Reappears at y=0.68 (raw distance 0.36 > max_centroid_dist 0.24, but velocity-predicted distance ~0.00!)
+        ev3, tr3 = fast_tracker.update([{"obj_class": "car", "confidence": 0.92, "bbox": [0.40, 0.64, 0.52, 0.72]}])
+        self.assertEqual(len(ev3), 1, "Fast highway car must keep track_id and count via velocity prediction")
+        self.assertEqual(ev3[0]["track_id"], fast_tid)
+        self.assertEqual(ev3[0]["direction"], "in")
+        self.assertEqual(ev3[0]["obj_class"], "car")
+        self.assertEqual(tr3[0]["id"], fast_tid)
+
+        # 4. Stopped vehicles & pedestrians: 0 crossings, stable IDs, exact live `in_frame` counts
+        stopped_tracker = traffic_analytics.LineCrossingTracker(line=line)
+        stopped_dets = [
+            {"obj_class": "car", "confidence": 0.91, "bbox": [0.15, 0.25, 0.27, 0.35]},
+            {"obj_class": "car", "confidence": 0.87, "bbox": [0.35, 0.28, 0.47, 0.38]},
+            {"obj_class": "truck", "confidence": 0.84, "bbox": [0.55, 0.20, 0.75, 0.36]},
+            {"obj_class": "person", "confidence": 0.88, "bbox": [0.80, 0.65, 0.85, 0.80]},
+        ]
+        initial_ids = None
+        for _ in range(8):
+            s_ev, s_tr = stopped_tracker.update(stopped_dets)
+            self.assertEqual(s_ev, [])
+            cur_ids = sorted(t["id"] for t in s_tr)
+            if initial_ids is None:
+                initial_ids = cur_ids
+            else:
+                self.assertEqual(cur_ids, initial_ids, "Stopped vehicles must retain stable track IDs")
+
+        in_frame = stopped_tracker.get_in_frame_summary()
+        self.assertEqual(
+            in_frame,
+            {
+                "total": 4,
+                "vehicles": 3,
+                "people": 1,
+                "by_type": {"person": 1, "car": 2, "bus": 0, "truck": 1, "motorbike": 0},
+            },
+        )
+
+    def test_server_serves_public_models_wasm_mjs_head_and_blocks_traversal(self) -> None:
+        models_dir = self.tmp_root / "models"
+        models_dir.mkdir(parents=True, exist_ok=True)
+        pub_models_dir = self.tmp_root / "public" / "models"
+        pub_models_dir.mkdir(parents=True, exist_ok=True)
+
+        (pub_models_dir / "ort-wasm-simd-threaded.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00")
+        (pub_models_dir / "ort-wasm-simd-threaded.mjs").write_text("export default function() {}", encoding="utf-8")
+        (pub_models_dir / "ort.wasm.min.js").write_text("window.ort = {};", encoding="utf-8")
+        (pub_models_dir / "yolov8n.onnx").write_bytes(b"ONNXDATA")
+        (pub_models_dir / "secret.py").write_text("print('nope')", encoding="utf-8")
+        (self.tmp_root / "public" / "escape.wasm").write_bytes(b"\x00asm")
+
+        cat_engine = public_catalog_engine.PublicCatalogEngine(
+            data_dir=self.data_dir,
+            discover_fn=lambda: [],
+            probe_fn=lambda cam: (True, 10.0, "ok"),
+        )
+        an_storage = analytics_storage.AnalyticsStorage(db_file=self.db_file)
+        inproc_srv = _InProcessDashboardServer(
+            data_file=self.data_file,
+            catalog_engine=cat_engine,
+            models_dir=models_dir,
+            public_models_dir=pub_models_dir,
+            analytics_storage_obj=an_storage,
+        )
+        try:
+            # 1. GET & HEAD for .wasm, .mjs, .js, .onnx served cleanly from public/models/
+            expected_assets = (
+                ("/models/ort-wasm-simd-threaded.wasm", "application/wasm", b"\x00asm\x01\x00\x00\x00"),
+                ("/models/ort-wasm-simd-threaded.mjs", "application/javascript", b"export default function() {}"),
+                ("/models/ort.wasm.min.js", "application/javascript", b"window.ort = {};"),
+                ("/models/yolov8n.onnx", "application/octet-stream", b"ONNXDATA"),
+            )
+            for path, exp_ctype, exp_body in expected_assets:
+                st, hdrs, body = _invoke_server_handler(inproc_srv, "GET", path)
+                self.assertEqual(st, 200, f"GET {path} failed with {st}")
+                self.assertIn(exp_ctype, hdrs.get("content-type", ""))
+                self.assertIn("max-age=86400", hdrs.get("cache-control", ""))
+                self.assertEqual(body, exp_body)
+
+                st_h, hdrs_h, body_h = _invoke_server_handler(inproc_srv, "HEAD", path)
+                self.assertEqual(st_h, 200, f"HEAD {path} failed with {st_h}")
+                self.assertEqual(body_h, b"")
+                self.assertEqual(hdrs_h.get("content-length"), str(len(exp_body)))
+
+            # 2. /static/hls.min.js served cleanly
+            st, hdrs, body = _invoke_server_handler(inproc_srv, "GET", "/static/hls.min.js")
+            self.assertEqual(st, 200)
+            self.assertIn("javascript", hdrs.get("content-type", ""))
+            self.assertGreater(len(body), 10000)
+
+            # 3. Traversal blocked (400) and disallowed extension blocked (403)
+            for bad in (
+                "/models/../escape.wasm",
+                "/models/%2e%2e/escape.wasm",
+                "/models/%2e%2e%2fescape.wasm",
+                "/models/sub/ort.wasm.min.js",
+            ):
+                st, _, raw = _invoke_server_handler(inproc_srv, "GET", bad)
+                self.assertEqual(st, 400, f"Traversal {bad} must return 400")
+                self.assertEqual(json.loads(raw)["error"], "invalid_path")
+
+            st, _, raw = _invoke_server_handler(inproc_srv, "GET", "/models/secret.py")
+            self.assertEqual(st, 403)
+            self.assertEqual(json.loads(raw)["error"], "forbidden")
+        finally:
+            inproc_srv.close()
 
     def test_frontend_analytics_syntax_ids_zero_cdn_and_safe_dom(self) -> None:
         import re
@@ -4136,6 +4582,10 @@ class TestHybridTrafficAndPeopleCounter(unittest.TestCase):
             "analytics-canvas",
             "analytics-feed-img",
             "analytics-feed-video",
+            "analytics-inframe-card",
+            "analytics-inframe-dot",
+            "analytics-inframe-summary",
+            "analytics-inframe-chips",
             "btn-engine-browser",
             "btn-engine-backend",
             "btn-analytics-toggle",
@@ -4157,15 +4607,33 @@ class TestHybridTrafficAndPeopleCounter(unittest.TestCase):
             required_analytics_ids.issubset(html_ids),
             f"Missing required analytics modal HTML IDs: {sorted(required_analytics_ids - html_ids)}",
         )
+        self.assertIn('<script src="/static/hls.min.js" defer></script>', html)
         self.assertIn('<script src="/static/traffic_counter.js" defer></script>', html)
 
-        # 3. Zero external CDN URLs across all static/* files
+        # 3. Same-origin hls.js + ONNX Runtime WASM + YOLOv8n wiring & zero crossOrigin block
+        self.assertIn("/models/ort.wasm.min.js", tc_js)
+        self.assertIn('wasmPaths = "/models/"', tc_js)
+        self.assertIn("numThreads = 1", tc_js)
+        self.assertIn("/models/yolov8n.onnx", tc_js)
+        self.assertNotIn("crossorigin", html.lower())
+        self.assertNotRegex(app_js, r"crossOrigin\s*=")
+        self.assertNotRegex(tc_js, r"crossOrigin\s*=")
+        self.assertIn("attachCloudVideo", app_js)
+        self.assertIn("syncBackgroundGridPause", app_js)
+
+        # 4. 5-class taxonomy enforced in UI (Person + Car, Bus, Truck, Motorbike; no SUV/Pickup/Bicycle cards)
+        self.assertNotIn("analytics-estimate-subtypes", html)
+        self.assertNotIn("analytics-estimate-subtypes", tc_js)
+        for cls_name in ("person", "car", "bus", "truck", "motorbike"):
+            self.assertIn(f'"{cls_name}"', tc_js)
+
+        # 5. Zero external CDN URLs across all static/* files
         self.assertNotRegex(html, r'(?:src|href)\s*=\s*["\']https?://')
         self.assertNotRegex(css, r"@import\s+|https?://")
         self.assertNotRegex(app_js, r"https?://(?:cdn|unpkg|cdnjs|jsdelivr|fonts\.googleapis)")
         self.assertNotRegex(tc_js, r"https?://")
 
-        # 4. Safe DOM rendering (zero unsafe sinks in traffic_counter.js; static-only innerHTML in app.js)
+        # 6. Safe DOM rendering (zero unsafe sinks in traffic_counter.js; static-only innerHTML in app.js)
         for unsafe_sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"):
             self.assertNotIn(unsafe_sink, tc_js, f"Unsafe DOM/JS sink {unsafe_sink} found in traffic_counter.js")
         for line in app_js.splitlines():
@@ -4178,9 +4646,11 @@ class TestHybridTrafficAndPeopleCounter(unittest.TestCase):
                     f"Dynamic interpolation in app.js innerHTML: {line.strip()}",
                 )
 
-        # 5. Balanced CSS braces and CamGuardApp bridge alignment
+        # 7. Balanced CSS braces, CamGuardApp bridge alignment, and start.sh .venv auto-detect
         self.assertEqual(css.count("{"), css.count("}"), "Unbalanced CSS braces in styles.css")
         self.assertIn("window.CamGuardApp", app_js)
+        start_sh = (CAM_DASHBOARD_DIR / "start.sh").read_text(encoding="utf-8")
+        self.assertIn(".venv/bin/python3", start_sh)
 
 
 if __name__ == "__main__":

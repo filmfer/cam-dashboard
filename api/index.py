@@ -21,6 +21,7 @@ import inspect
 import ipaddress
 import json
 import os
+import re
 import socket
 import ssl
 import sys
@@ -29,7 +30,7 @@ import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from typing import Any
-from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.parse import parse_qs, quote, urljoin, urlsplit
 
 _ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT_DIR not in sys.path:
@@ -176,15 +177,33 @@ FEATURED_CLOUD_CAMERA_IDS: tuple[str, ...] = (
     "pub-traffic-am-ca-d7-101",
 )
 
-_ALLOWED_NON_IMAGE_CONTENT_TYPES: frozenset[str] = frozenset(
+_HLS_PLAYLIST_CONTENT_TYPES: frozenset[str] = frozenset(
     {
         "application/vnd.apple.mpegurl",
         "application/x-mpegurl",
         "audio/mpegurl",
         "audio/x-mpegurl",
+    }
+)
+
+_ALLOWED_NON_IMAGE_CONTENT_TYPES: frozenset[str] = _HLS_PLAYLIST_CONTENT_TYPES | frozenset(
+    {
         "video/mp4",
     }
 )
+
+_PATH_GATED_MEDIA_CONTENT_TYPES: frozenset[str] = frozenset(
+    {
+        "video/mp2t",
+        "video/iso.segment",
+        "audio/mp4",
+        "application/octet-stream",
+    }
+)
+
+_ALLOWED_SEGMENT_EXTENSIONS: tuple[str, ...] = (".ts", ".m4s", ".mp4", ".m3u8")
+_HLS_URI_ATTR_RE = re.compile(r'URI="([^"]+)"')
+_BYTE_RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 
 _BLOCKED_EXACT_HOSTS: frozenset[str] = frozenset(
     {
@@ -300,7 +319,7 @@ def _is_public_global_ip(ip_str: str) -> bool:
     return True
 
 
-def _is_allowed_content_type(raw_content_type: str) -> str | None:
+def _is_allowed_content_type(raw_content_type: str, url_path: str = "") -> str | None:
     """Validate and return normalized media content type if allowlisted, else None."""
     ctype = str(raw_content_type or "").split(";", 1)[0].strip().lower()
     if not ctype:
@@ -312,7 +331,49 @@ def _is_allowed_content_type(raw_content_type: str) -> str | None:
         return ctype
     if ctype in _ALLOWED_NON_IMAGE_CONTENT_TYPES:
         return ctype
+    if ctype in _PATH_GATED_MEDIA_CONTENT_TYPES:
+        clean_path = urlsplit(str(url_path or "")).path.lower()
+        if clean_path.endswith(_ALLOWED_SEGMENT_EXTENSIONS):
+            return ctype
     return None
+
+
+def _proxy_wrap_uri(raw_uri: str, base_url: str, proxy_prefix: str = "/api/proxy-image?url=") -> str:
+    """Resolve a playlist URI against `base_url` and wrap it in the same-origin proxy URL."""
+    trimmed = str(raw_uri or "").strip()
+    if not trimmed:
+        return trimmed
+    if trimmed.startswith(proxy_prefix):
+        return trimmed
+    abs_url = urljoin(base_url, trimmed)
+    return f"{proxy_prefix}{quote(abs_url, safe='')}"
+
+
+def rewrite_hls_playlist(
+    playlist_text: str,
+    base_url: str,
+    proxy_prefix: str = "/api/proxy-image?url=",
+) -> str:
+    """Rewrite all media segment, variant playlist, and tag URI="..." references in an M3U8."""
+    cleaned = playlist_text.lstrip("\ufeff")
+    out_lines: list[str] = []
+    for raw_line in cleaned.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            out_lines.append("")
+            continue
+        if stripped.startswith("#"):
+            if 'URI="' in raw_line:
+                rewritten = _HLS_URI_ATTR_RE.sub(
+                    lambda m: f'URI="{_proxy_wrap_uri(m.group(1), base_url, proxy_prefix)}"',
+                    raw_line,
+                )
+                out_lines.append(rewritten)
+            else:
+                out_lines.append(raw_line)
+        else:
+            out_lines.append(_proxy_wrap_uri(stripped, base_url, proxy_prefix))
+    return "\n".join(out_lines) + ("\n" if cleaned.endswith("\n") else "")
 
 
 def _parse_literal_ip_candidate(hostname: str) -> str | None:
@@ -519,7 +580,10 @@ def fetch_proxied_media(raw_url: str) -> tuple[bytes, str]:
                 headers={
                     "Host": host_header,
                     "User-Agent": "CamGuard-NVR-Cloud/1.0 (+https://github.com)",
-                    "Accept": "image/*, application/vnd.apple.mpegurl, application/x-mpegurl, video/mp4;q=0.8",
+                    "Accept": (
+                        "image/*, application/vnd.apple.mpegurl, application/x-mpegurl, "
+                        "video/mp4, video/mp2t, video/iso.segment, application/octet-stream;q=0.7"
+                    ),
                     "Accept-Encoding": "identity",
                     "Connection": "close",
                 },
@@ -551,8 +615,9 @@ def fetch_proxied_media(raw_url: str) -> tuple[bytes, str]:
                     f"Upstream media server returned HTTP {resp.status}.",
                 )
 
+            final_path = urlsplit(current_url).path
             raw_ctype = resp.getheader("Content-Type", "")
-            allowed_ctype = _is_allowed_content_type(raw_ctype)
+            allowed_ctype = _is_allowed_content_type(raw_ctype, url_path=final_path)
             if allowed_ctype is None:
                 raise ProxyValidationError(
                     HTTPStatus.FORBIDDEN,
@@ -587,7 +652,28 @@ def fetch_proxied_media(raw_url: str) -> tuple[bytes, str]:
                     )
                 chunks.append(chunk)
 
-            return b"".join(chunks), allowed_ctype
+            payload = b"".join(chunks)
+            is_hls_candidate = allowed_ctype in _HLS_PLAYLIST_CONTENT_TYPES or final_path.lower().endswith(".m3u8")
+            if is_hls_candidate:
+                text = payload.decode("utf-8", errors="replace")
+                trimmed_head = text.lstrip("\ufeff \t\r\n")
+                if trimmed_head.startswith("#EXTM3U"):
+                    rewritten_bytes = rewrite_hls_playlist(text, base_url=current_url).encode("utf-8")
+                    if len(rewritten_bytes) > MAX_PROXY_BYTES:
+                        raise ProxyValidationError(
+                            HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                            "payload_too_large",
+                            f"Rewritten HLS playlist exceeds {MAX_PROXY_BYTES // (1024 * 1024)} MB limit.",
+                        )
+                    return rewritten_bytes, "application/vnd.apple.mpegurl"
+                if allowed_ctype == "application/octet-stream":
+                    raise ProxyValidationError(
+                        HTTPStatus.FORBIDDEN,
+                        "disallowed_content_type",
+                        "Upstream .m3u8 payload is not a valid #EXTM3U playlist.",
+                    )
+
+            return payload, allowed_ctype
         except ProxyValidationError:
             raise
         except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
@@ -635,8 +721,8 @@ class handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         if cors:
             self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
+            self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept, Range")
 
     def _send_json(
         self,
@@ -682,6 +768,7 @@ class handler(BaseHTTPRequestHandler):
             "styles.css": "text/css; charset=utf-8",
             "app.js": "application/javascript; charset=utf-8",
             "traffic_counter.js": "application/javascript; charset=utf-8",
+            "hls.min.js": "application/javascript; charset=utf-8",
         }
         content_type = allowed.get(rel_name)
         if not content_type:
@@ -760,12 +847,9 @@ class handler(BaseHTTPRequestHandler):
                     "classes": [
                         "person",
                         "car",
-                        "suv",
-                        "pickup",
-                        "truck",
                         "bus",
+                        "truck",
                         "motorbike",
-                        "bicycle",
                     ],
                     "message": "Client-side Browser AI counting runs directly on your device on Vercel Free.",
                 },
@@ -1092,11 +1176,50 @@ class handler(BaseHTTPRequestHandler):
             self._send_error_json(exc.status, exc.code, exc.message)
             return
 
+        is_playlist = content_type in _HLS_PLAYLIST_CONTENT_TYPES
+        cache_hdr = "no-store" if is_playlist else "public, max-age=5"
+
+        # Support single HTTP byte-range requests for smooth MP4 <video> playback (e.g. Safari)
+        range_hdr = (self.headers.get("Range") or "").strip() if not is_playlist else ""
+        if range_hdr and data:
+            m = _BYTE_RANGE_RE.match(range_hdr)
+            if m:
+                start_s, end_s = m.group(1), m.group(2)
+                total_len = len(data)
+                if start_s == "" and end_s != "":
+                    suffix_len = int(end_s)
+                    start = max(0, total_len - suffix_len)
+                    end = total_len - 1
+                elif start_s != "":
+                    start = int(start_s)
+                    end = int(end_s) if end_s != "" else total_len - 1
+                else:
+                    start, end = 0, -1
+
+                if 0 <= start < total_len:
+                    end = min(end, total_len - 1)
+                    if end >= start:
+                        slice_bytes = data[start : end + 1]
+                        self.send_response(HTTPStatus.PARTIAL_CONTENT)
+                        self._send_common_headers(cors=True)
+                        self.send_header("Content-Type", content_type)
+                        self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{total_len}")
+                        self.send_header("Cache-Control", cache_hdr)
+                        self.send_header("Content-Length", str(len(slice_bytes)))
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        self.wfile.write(slice_bytes)
+                        return
+
         self.send_response(HTTPStatus.OK)
         self._send_common_headers(cors=True)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
-        self.send_header("Cache-Control", "public, max-age=5")
+        if not is_playlist:
+            self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Cache-Control", cache_hdr)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Connection", "close")
         self.end_headers()
