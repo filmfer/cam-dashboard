@@ -26,7 +26,8 @@
     radar: `<svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7.5" opacity="0.35"/><circle cx="10" cy="10" r="4" opacity="0.7"/><path d="M10 10L15.3 4.7"/><circle cx="10" cy="10" r="1.2" fill="currentColor"/></svg>`,
     spinnerSm: `<svg class="is-spinning" viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="10" cy="10" r="7" opacity="0.25"/><path d="M10 3a7 7 0 0 1 7 7"/></svg>`,
     eyeOpen: `<svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2.2 10s3-5.2 7.8-5.2S17.8 10 17.8 10s-3 5.2-7.8 5.2S2.2 10 2.2 10z"/><circle cx="10" cy="10" r="2.3"/></svg>`,
-    eyeClosed: `<svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3l14 14"/><path d="M8.5 8.5a2.3 2.3 0 0 0 3 3"/><path d="M6.2 6.3C4 7.5 2.5 10 2.5 10s2.8 4.8 7.5 4.8c1.4 0 2.7-.4 3.8-1"/><path d="M9.9 5.2h.1c4.7 0 7.5 4.8 7.5 4.8a13.6 13.6 0 0 1-2.1 2.7"/></svg>`
+    eyeClosed: `<svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3l14 14"/><path d="M8.5 8.5a2.3 2.3 0 0 0 3 3"/><path d="M6.2 6.3C4 7.5 2.5 10 2.5 10s2.8 4.8 7.5 4.8c1.4 0 2.7-.4 3.8-1"/><path d="M9.9 5.2h.1c4.7 0 7.5 4.8 7.5 4.8a13.6 13.6 0 0 1-2.1 2.7"/></svg>`,
+    analytics: `<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 15.5h14"/><path d="M5.5 13V9.2"/><path d="M10 13V5.5"/><path d="M14.5 13V7.6"/><circle cx="10" cy="4.2" r="1.2" fill="currentColor" stroke="none"/></svg>`
   };
 
   const state = {
@@ -182,6 +183,7 @@
     dom.btnFocusPower = qs("btn-focus-power");
     dom.btnFocusRevoke = qs("btn-focus-revoke");
     dom.btnFocusCreds = qs("btn-focus-creds");
+    dom.btnFocusAnalytics = qs("btn-focus-analytics");
     dom.btnFocusSnapshot = qs("btn-focus-snapshot");
     dom.btnFocusNativeFs = qs("btn-focus-native-fs");
     dom.focusViewport = qs("focus-viewport");
@@ -1228,7 +1230,19 @@
     clockEl.className = "cam-hud-clock mono";
     clockEl.hidden = true;
 
-    hudRight.append(hudBadges, clockEl);
+    const analyticsPill = document.createElement("button");
+    analyticsPill.type = "button";
+    analyticsPill.className = "analytics-card-pill mono";
+    analyticsPill.title = "Active AI Traffic & People Counter — click to open Studio";
+    analyticsPill.hidden = true;
+    analyticsPill.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (window.CamGuardAnalytics && typeof window.CamGuardAnalytics.open === "function") {
+        window.CamGuardAnalytics.open(cam.id);
+      }
+    });
+
+    hudRight.append(hudBadges, clockEl, analyticsPill);
     hudTop.append(hudLeft, hudRight);
 
     // Center state overlay (OFF / LOCKED / CONNECTING / ERROR)
@@ -1281,6 +1295,18 @@
       if (latest) revokeCameraPermission(latest);
     });
 
+    const btnAnalytics = document.createElement("button");
+    btnAnalytics.type = "button";
+    btnAnalytics.className = "tool-btn tool-btn--analytics";
+    btnAnalytics.title = "Traffic & People AI Counter Studio";
+    btnAnalytics.setAttribute("aria-label", `Count / AI for ${cam.name || cam.ip || "camera"}`);
+    btnAnalytics.innerHTML = `${ICONS.analytics}<span class="tool-btn-label">Count / AI</span>`;
+    btnAnalytics.addEventListener("click", () => {
+      if (window.CamGuardAnalytics && typeof window.CamGuardAnalytics.open === "function") {
+        window.CamGuardAnalytics.open(cam.id);
+      }
+    });
+
     const btnCreds = document.createElement("button");
     btnCreds.type = "button";
     btnCreds.className = "tool-btn tool-btn--icon";
@@ -1313,7 +1339,7 @@
     btnDelete.innerHTML = ICONS.trash;
     btnDelete.addEventListener("click", () => openDeleteModal(cam.id));
 
-    footerActions.append(btnPower, btnRevoke, btnCreds, btnSnap, btnFocus, btnDelete);
+    footerActions.append(btnPower, btnRevoke, btnAnalytics, btnCreds, btnSnap, btnFocus, btnDelete);
     footer.append(footerMeta, footerActions);
     card.append(viewport, footer);
 
@@ -1332,6 +1358,7 @@
         feedCatPill,
         statusPill,
         clockEl,
+        analyticsPill,
         overlay,
         overlayIcon,
         overlayTitle,
@@ -1340,6 +1367,7 @@
         footerMeta,
         btnPower,
         btnRevoke,
+        btnAnalytics,
         btnCreds,
         btnSnap,
         btnFocus,
@@ -1677,6 +1705,9 @@
         tile.card.remove();
         state.tileMap.delete(id);
         state.streamTokens.delete(id);
+        if (window.CamGuardAnalytics && typeof window.CamGuardAnalytics.onCameraRemoved === "function") {
+          window.CamGuardAnalytics.onCameraRemoved(id);
+        }
       }
     }
 
@@ -1701,6 +1732,10 @@
       } else {
         closeModal("focus-modal");
       }
+    }
+
+    if (window.CamGuardAnalytics && typeof window.CamGuardAnalytics.onCamerasUpdated === "function") {
+      window.CamGuardAnalytics.onCamerasUpdated();
     }
   }
 
@@ -2339,6 +2374,10 @@
       resetPasswordInput(dom.addPassword);
     } else if (modalId === "public-cams-modal") {
       stopPublicRefreshPolling();
+    } else if (modalId === "analytics-modal") {
+      if (window.CamGuardAnalytics && typeof window.CamGuardAnalytics.onModalClosed === "function") {
+        window.CamGuardAnalytics.onModalClosed();
+      }
     }
 
     const anyOpen = Array.from(document.querySelectorAll(".modal-backdrop")).some((m) => !m.hidden);
@@ -2348,7 +2387,7 @@
   }
 
   function closeTopModal() {
-    const order = ["delete-modal", "permission-modal", "creds-modal", "add-modal", "public-cams-modal", "focus-modal"];
+    const order = ["delete-modal", "permission-modal", "creds-modal", "add-modal", "analytics-modal", "public-cams-modal", "focus-modal"];
     for (const id of order) {
       const el = qs(id);
       if (el && !el.hidden) {
@@ -3750,6 +3789,13 @@
     dom.btnFocusCreds.addEventListener("click", () => {
       if (state.focusCamId) openCredsModal(state.focusCamId);
     });
+    if (dom.btnFocusAnalytics) {
+      dom.btnFocusAnalytics.addEventListener("click", () => {
+        if (state.focusCamId && window.CamGuardAnalytics && typeof window.CamGuardAnalytics.open === "function") {
+          window.CamGuardAnalytics.open(state.focusCamId);
+        }
+      });
+    }
     dom.btnFocusSnapshot.addEventListener("click", () => {
       if (state.focusCamId) downloadSnapshot(state.focusCamId);
     });
@@ -3845,7 +3891,32 @@
     } else {
       await fetchCameras(false);
     }
+    if (window.CamGuardAnalytics && typeof window.CamGuardAnalytics.onAppReady === "function") {
+      window.CamGuardAnalytics.onAppReady();
+    }
   }
+
+  window.CamGuardApp = {
+    getCamera: (camId) => state.cameraMap.get(camId) || null,
+    getCameras: () => state.cameras.slice(),
+    isCloudMode: () => Boolean(state.cloudMode),
+    getTileElements: (camId) => {
+      const tile = state.tileMap.get(camId);
+      return tile ? tile.els : null;
+    },
+    detectCameraStreamType,
+    getStreamTypeMeta,
+    normalizeState,
+    resolveCloudPlaybackMode,
+    buildProxyImageUrl,
+    appendCacheBuster,
+    getStreamToken,
+    apiRequest,
+    showToast,
+    openModal,
+    closeModal,
+    toggleCamera
+  };
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", init);

@@ -26,10 +26,12 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
+MODELS_DIR = BASE_DIR / "models"
 
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
+from analytics_storage import AnalyticsStorage
 from camera_manager import (
     AuthRequiredError,
     CameraManager,
@@ -44,6 +46,7 @@ from storage import (
     redact_secrets,
     utc_now_iso,
 )
+from traffic_analytics import AnalyticsManager
 
 MAX_JSON_BODY_BYTES = 1024 * 1024  # 1 MiB
 
@@ -53,7 +56,15 @@ mimetypes.add_type("text/css; charset=utf-8", ".css")
 mimetypes.add_type("image/svg+xml", ".svg")
 
 _CAM_ID_RE = re.compile(r"^/api/cameras/([^/]+)$")
-_CAM_ACTION_RE = re.compile(r"^/api/cameras/([^/]+)/(credentials|toggle|permission|stream|snapshot)$")
+_CAM_ACTION_RE = re.compile(r"^/api/cameras/([^/]+)/(credentials|toggle|permission|stream|snapshot|analytics)$")
+_CAM_ANALYTICS_ACTION_RE = re.compile(r"^/api/cameras/([^/]+)/analytics/(start|stop|reset|line)$")
+_MODEL_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_ALLOWED_MODEL_EXTENSIONS: dict[str, str] = {
+    ".onnx": "application/octet-stream",
+    ".json": "application/json; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".wasm": "application/wasm",
+}
 
 
 def _default_discover_cameras(subnet: str | None = None, timeout: float = 4.0) -> list[dict[str, Any]]:
@@ -284,20 +295,38 @@ class CamDashboardServer(ThreadingHTTPServer):
         storage: CameraStorage,
         camera_manager: CameraManager,
         static_dir: Path = STATIC_DIR,
+        models_dir: Path = MODELS_DIR,
         discover_fn: Callable[..., list[dict[str, Any]] | dict[str, Any]] | None = None,
         public_search_fn: Callable[..., dict[str, Any]] | None = None,
         catalog_engine: Any = None,
+        analytics_storage: AnalyticsStorage | None = None,
+        analytics_manager: AnalyticsManager | None = None,
         quiet: bool = False,
     ) -> None:
         self.storage = storage
         self.camera_manager = camera_manager
         self.static_dir = Path(static_dir).resolve()
+        self.models_dir = Path(models_dir).resolve()
         self.discover_fn = discover_fn or _default_discover_network
         self.public_search_fn = public_search_fn or _default_search_public_cameras
         self.catalog_engine = (
             catalog_engine
             if catalog_engine is not None
             else _create_default_catalog_engine(storage.data_file.parent)
+        )
+        self.analytics_storage = (
+            analytics_storage
+            if analytics_storage is not None
+            else AnalyticsStorage(db_file=storage.data_file.parent / "analytics.db")
+        )
+        self.analytics_manager = (
+            analytics_manager
+            if analytics_manager is not None
+            else AnalyticsManager(
+                camera_manager=camera_manager,
+                storage=self.analytics_storage,
+                models_dir=self.models_dir,
+            )
         )
         self.quiet = quiet
 
@@ -347,6 +376,14 @@ class CamDashboardServer(ThreadingHTTPServer):
         if self._shutdown_called:
             return
         self._shutdown_called = True
+        try:
+            self.analytics_manager.stop_all()
+        except Exception:
+            pass
+        try:
+            self.analytics_storage.close()
+        except Exception:
+            pass
         try:
             self.camera_manager.shutdown()
         except Exception:
@@ -464,11 +501,69 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(content)
 
+    def _serve_model_file(self, raw_rel_path: str) -> None:
+        """Safely serve local ONNX/JSON model assets from `models/` without path traversal."""
+        raw_tail = raw_rel_path or ""
+        decoded = unquote(raw_tail)
+        if (
+            not decoded
+            or "/" in raw_tail
+            or "\\" in raw_tail
+            or "/" in decoded
+            or "\\" in decoded
+            or ".." in raw_tail
+            or ".." in decoded
+            or "\x00" in decoded
+            or not _MODEL_FILENAME_RE.match(decoded)
+        ):
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "invalid_path", "Invalid model filename.")
+            return
+
+        ext = Path(decoded).suffix.lower()
+        ctype = _ALLOWED_MODEL_EXTENSIONS.get(ext)
+        if not ctype:
+            self._send_error_json(
+                HTTPStatus.FORBIDDEN,
+                "forbidden",
+                "Only .onnx, .json, .js, and .wasm files may be served from /models/.",
+            )
+            return
+
+        models_root = Path(self.server.models_dir).resolve()
+        try:
+            candidate = models_root / decoded
+            target = candidate.resolve()
+        except OSError:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "invalid_path", "Invalid model path.")
+            return
+
+        if not target.is_relative_to(models_root) or not target.is_file():
+            self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Model asset not found: {decoded}")
+            return
+
+        try:
+            content = target.read_bytes()
+        except OSError:
+            self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "read_error", "Unable to read model asset.")
+            return
+
+        self.send_response(HTTPStatus.OK)
+        self._send_security_headers()
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "public, max-age=300")
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        try:
+            self.wfile.write(content)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
     # ---- HTTP Verb Dispatch ----
 
     def do_OPTIONS(self) -> None:
         self.send_response(HTTPStatus.NO_CONTENT)
-        self.send_header("Allow", "GET, POST, DELETE, OPTIONS")
+        self.send_header("Allow", "GET, POST, PUT, DELETE, OPTIONS")
         self.send_header("Content-Length", "0")
         self.send_header("Connection", "close")
         self.end_headers()
@@ -485,11 +580,14 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
         if path.startswith("/static/"):
             self._serve_static_file(unquote(path[len("/static/"):]))
             return
-        if path in ("/styles.css", "/app.js", "/favicon.ico"):
+        if path.startswith("/models/"):
+            self._serve_model_file(path[len("/models/"):])
+            return
+        if path in ("/styles.css", "/app.js", "/traffic_counter.js", "/favicon.ico"):
             self._serve_static_file(path.lstrip("/"))
             return
 
-        # Health & Camera list
+        # Health & Analytics Status
         if path == "/api/health":
             self._send_json(
                 HTTPStatus.OK,
@@ -500,6 +598,10 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
                     "mobile_device_count": self.server.storage.mobile_device_count(),
                 },
             )
+            return
+
+        if path == "/api/analytics/status":
+            self._send_json(HTTPStatus.OK, self.server.analytics_manager.get_capabilities())
             return
 
         if path == "/api/public-cameras":
@@ -546,7 +648,7 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {**cam, "camera": cam})
             return
 
-        # Streaming & snapshot routes
+        # Streaming, snapshot & analytics routes
         m_act = _CAM_ACTION_RE.match(path)
         if m_act:
             cam_id = unquote(m_act.group(1))
@@ -557,6 +659,9 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
             if action == "snapshot":
                 download = query.get("download", ["0"])[0] in ("1", "true", "yes")
                 self._handle_snapshot(cam_id, download=download)
+                return
+            if action == "analytics":
+                self._handle_get_camera_analytics(cam_id)
                 return
 
         self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Route not found: {path}")
@@ -581,6 +686,23 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
             self._handle_add_camera()
             return
 
+        m_an = _CAM_ANALYTICS_ACTION_RE.match(path)
+        if m_an:
+            cam_id = unquote(m_an.group(1))
+            an_action = m_an.group(2)
+            if an_action == "start":
+                self._handle_analytics_start(cam_id)
+                return
+            if an_action == "stop":
+                self._handle_analytics_stop(cam_id)
+                return
+            if an_action == "reset":
+                self._handle_analytics_reset(cam_id)
+                return
+            if an_action == "line":
+                self._handle_analytics_line(cam_id)
+                return
+
         m_act = _CAM_ACTION_RE.match(path)
         if m_act:
             cam_id = unquote(m_act.group(1))
@@ -597,6 +719,20 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
 
         self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Route not found: {path}")
 
+    def do_PUT(self) -> None:
+        parsed = urlsplit(self.path)
+        path = parsed.path
+
+        m_an = _CAM_ANALYTICS_ACTION_RE.match(path)
+        if m_an:
+            cam_id = unquote(m_an.group(1))
+            an_action = m_an.group(2)
+            if an_action == "line":
+                self._handle_analytics_line(cam_id)
+                return
+
+        self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Route not found: {path}")
+
     def do_DELETE(self) -> None:
         parsed = urlsplit(self.path)
         path = parsed.path
@@ -604,6 +740,10 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
         m_id = _CAM_ID_RE.match(path)
         if m_id:
             cam_id = unquote(m_id.group(1))
+            try:
+                self.server.analytics_manager.stop_camera(cam_id)
+            except Exception:
+                pass
             removed = self.server.camera_manager.remove_camera(cam_id)
             if not removed:
                 self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Camera '{cam_id}' not found.")
@@ -1220,15 +1360,110 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
+    # ---- Traffic & People Analytics endpoints ----
+
+    def _handle_get_camera_analytics(self, cam_id: str) -> None:
+        if self.server.storage.get_camera(cam_id) is None:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Camera '{cam_id}' not found.")
+            return
+        payload = self.server.analytics_manager.get_camera_analytics(cam_id)
+        self._send_json(HTTPStatus.OK, payload)
+
+    def _handle_analytics_start(self, cam_id: str) -> None:
+        cam = self.server.camera_manager.get_sanitized_camera(cam_id)
+        if cam is None:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Camera '{cam_id}' not found.")
+            return
+
+        try:
+            body = self._read_json_body(optional=True)
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "bad_request", str(exc))
+            return
+
+        # Auto-enable the camera when permitted/authed so background analytics gets live frames
+        if not cam.get("enabled"):
+            try:
+                self.server.camera_manager.turn_on(cam_id)
+            except AuthRequiredError as exc:
+                self._send_error_json(
+                    HTTPStatus.UNAUTHORIZED,
+                    "auth_required",
+                    str(exc),
+                    extra={"camera_id": cam_id},
+                )
+                return
+            except PermissionRequiredError as exc:
+                self._send_error_json(
+                    HTTPStatus.FORBIDDEN,
+                    "permission_required",
+                    str(exc),
+                    extra={"camera_id": cam_id},
+                )
+                return
+
+        try:
+            payload = self.server.analytics_manager.start_camera(cam_id, config=body)
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "bad_request", str(exc))
+            return
+
+        self._send_json(HTTPStatus.OK, payload)
+
+    def _handle_analytics_stop(self, cam_id: str) -> None:
+        if self.server.storage.get_camera(cam_id) is None:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Camera '{cam_id}' not found.")
+            return
+        payload = self.server.analytics_manager.stop_camera(cam_id)
+        self._send_json(HTTPStatus.OK, payload)
+
+    def _handle_analytics_reset(self, cam_id: str) -> None:
+        if self.server.storage.get_camera(cam_id) is None:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Camera '{cam_id}' not found.")
+            return
+        payload = self.server.analytics_manager.reset_camera(cam_id)
+        self._send_json(HTTPStatus.OK, payload)
+
+    def _handle_analytics_line(self, cam_id: str) -> None:
+        if self.server.storage.get_camera(cam_id) is None:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Camera '{cam_id}' not found.")
+            return
+        try:
+            body = self._read_json_body(optional=True)
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "bad_request", str(exc))
+            return
+
+        line = body.get("line") if "line" in body else None
+        invert_direction = body.get("invert_direction") if "invert_direction" in body else None
+        extra_keys = ("count_people", "count_vehicles", "confidence", "estimate_subtypes")
+        extra_config = {k: body[k] for k in extra_keys if k in body}
+
+        try:
+            payload = self.server.analytics_manager.update_line(
+                cam_id,
+                line=line,
+                invert_direction=invert_direction,
+                extra_config=extra_config or None,
+            )
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "bad_request", str(exc))
+            return
+
+        self._send_json(HTTPStatus.OK, payload)
+
 
 def create_server(
     host: str = "127.0.0.1",
     port: int = 8787,
     data_file: str | Path | None = None,
     static_dir: Path = STATIC_DIR,
+    models_dir: Path = MODELS_DIR,
     discover_fn: Callable[..., list[dict[str, Any]] | dict[str, Any]] | None = None,
     public_search_fn: Callable[..., dict[str, Any]] | None = None,
     catalog_engine: Any = None,
+    analytics_storage: AnalyticsStorage | None = None,
+    analytics_manager: AnalyticsManager | None = None,
     quiet: bool = False,
     start_enabled: bool = True,
 ) -> CamDashboardServer:
@@ -1242,9 +1477,12 @@ def create_server(
         storage=storage,
         camera_manager=manager,
         static_dir=static_dir,
+        models_dir=models_dir,
         discover_fn=discover_fn,
         public_search_fn=public_search_fn,
         catalog_engine=catalog_engine,
+        analytics_storage=analytics_storage,
+        analytics_manager=analytics_manager,
         quiet=quiet,
     )
 

@@ -36,6 +36,7 @@ CAM_DASHBOARD_DIR = (
 if str(CAM_DASHBOARD_DIR) not in sys.path:
     sys.path.insert(0, str(CAM_DASHBOARD_DIR))
 
+import analytics_storage  # noqa: E402
 import camera_manager  # noqa: E402
 import oui_vendors  # noqa: E402
 import public_cameras  # noqa: E402
@@ -43,6 +44,74 @@ import public_catalog_engine  # noqa: E402
 import scanner  # noqa: E402
 import server  # noqa: E402
 import storage  # noqa: E402
+import traffic_analytics  # noqa: E402
+
+_GUARDED_OPTIONAL_AI_IMPORTS: dict[str, frozenset[str]] = {
+    "traffic_analytics.py": frozenset({"onnxruntime", "numpy", "PIL", "ultralytics"}),
+}
+
+
+def _assert_stdlib_or_guarded_optional_imports(
+    test_case: unittest.TestCase,
+    py_path: Path,
+    local_mods: set[str],
+) -> None:
+    """Assert core modules use pure Python 3 stdlib and optional AI imports are guarded."""
+    import ast
+
+    stdlib = sys.stdlib_module_names
+    allowed_optional = _GUARDED_OPTIONAL_AI_IMPORTS.get(py_path.name, frozenset())
+    tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+
+    guarded_import_ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Try):
+            catches_import_error = any(
+                (isinstance(h.type, ast.Name) and h.type.id in ("ImportError", "ModuleNotFoundError"))
+                or (
+                    isinstance(h.type, ast.Tuple)
+                    and any(
+                        isinstance(elt, ast.Name) and elt.id in ("ImportError", "ModuleNotFoundError")
+                        for elt in h.type.elts
+                    )
+                )
+                for h in node.handlers
+            )
+            if catches_import_error:
+                for stmt in node.body:
+                    for sub in ast.walk(stmt):
+                        guarded_import_ids.add(id(sub))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                if top in stdlib or top in local_mods:
+                    continue
+                test_case.assertIn(
+                    top,
+                    allowed_optional,
+                    f"Non-stdlib import {top} in {py_path}",
+                )
+                test_case.assertIn(
+                    id(node),
+                    guarded_import_ids,
+                    f"Optional import {top} in {py_path} must be guarded by try/except ImportError",
+                )
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            top = node.module.split(".")[0]
+            if top in stdlib or top in local_mods:
+                continue
+            test_case.assertIn(
+                top,
+                allowed_optional,
+                f"Non-stdlib import {top} in {py_path}",
+            )
+            test_case.assertIn(
+                id(node),
+                guarded_import_ids,
+                f"Optional import {top} in {py_path} must be guarded by try/except ImportError",
+            )
 
 
 EXPECTED_SCANNER_KEYS = {
@@ -2453,19 +2522,10 @@ class TestMobileDevicesDiscoveryAndUI(unittest.TestCase):
         self.assertIn("macSpan.textContent", fn_body)
         self.assertIn("chip.textContent", fn_body)
 
-        # Pure Python 3 stdlib check across all top-level modules
+        # Pure Python 3 stdlib check across all top-level modules (with guarded optional AI imports)
         local_mods = {p.stem for p in CAM_DASHBOARD_DIR.glob("*.py")}
-        stdlib = sys.stdlib_module_names
         for py_path in sorted(CAM_DASHBOARD_DIR.glob("*.py")):
-            tree = ast.parse(py_path.read_text(encoding="utf-8"))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        top = alias.name.split(".")[0]
-                        self.assertIn(top, stdlib | local_mods, f"Non-stdlib import {top} in {py_path.name}")
-                elif isinstance(node, ast.ImportFrom) and node.module:
-                    top = node.module.split(".")[0]
-                    self.assertIn(top, stdlib | local_mods, f"Non-stdlib import {top} in {py_path.name}")
+            _assert_stdlib_or_guarded_optional_imports(self, py_path, local_mods)
 
 
 def _invoke_vercel_handler(
@@ -2885,20 +2945,11 @@ class TestVercelCloudModeAndSSRF(unittest.TestCase):
 
         # 5. Pure Python 3 stdlib & py_compile check across ALL .py files including api/index.py
         local_mods = {p.stem for p in CAM_DASHBOARD_DIR.glob("*.py")}
-        stdlib = sys.stdlib_module_names
         py_files = sorted(list(CAM_DASHBOARD_DIR.glob("*.py")) + list((CAM_DASHBOARD_DIR / "api").glob("*.py")))
         self.assertTrue(any(p.name == "index.py" and p.parent.name == "api" for p in py_files))
         for py_path in py_files:
             py_compile.compile(str(py_path), doraise=True)
-            tree = ast.parse(py_path.read_text(encoding="utf-8"))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        top = alias.name.split(".")[0]
-                        self.assertIn(top, stdlib | local_mods, f"Non-stdlib import {top} in {py_path}")
-                elif isinstance(node, ast.ImportFrom) and node.module:
-                    top = node.module.split(".")[0]
-                    self.assertIn(top, stdlib | local_mods, f"Non-stdlib import {top} in {py_path}")
+            _assert_stdlib_or_guarded_optional_imports(self, py_path, local_mods)
 
 
 class _InProcessDashboardServer:
@@ -2910,15 +2961,42 @@ class _InProcessDashboardServer:
         data_file: Path,
         catalog_engine: public_catalog_engine.PublicCatalogEngine,
         public_search_fn: object = None,
+        models_dir: Path | None = None,
+        analytics_storage_obj: analytics_storage.AnalyticsStorage | None = None,
+        analytics_manager_obj: traffic_analytics.AnalyticsManager | None = None,
     ) -> None:
         self.storage = storage.CameraStorage(data_file=data_file)
         self.camera_manager = camera_manager.CameraManager(storage=self.storage)
         self.static_dir = (CAM_DASHBOARD_DIR / "static").resolve()
+        self.models_dir = (
+            Path(models_dir).resolve()
+            if models_dir is not None
+            else (data_file.parent / "models").resolve()
+        )
         self.discover_fn = lambda subnet=None, timeout=1.0: {"cameras": [], "mobile_devices": []}
         self.public_search_fn = public_search_fn or server._default_search_public_cameras
         self.catalog_engine = catalog_engine
+        self.analytics_storage = (
+            analytics_storage_obj
+            if analytics_storage_obj is not None
+            else analytics_storage.AnalyticsStorage(db_file=data_file.parent / "analytics.db")
+        )
+        self.analytics_manager = (
+            analytics_manager_obj
+            if analytics_manager_obj is not None
+            else traffic_analytics.AnalyticsManager(
+                camera_manager=self.camera_manager,
+                storage=self.analytics_storage,
+                models_dir=self.models_dir,
+            )
+        )
         self.quiet = True
         self.is_scanning = False
+
+    def close(self) -> None:
+        self.analytics_manager.stop_all()
+        self.analytics_storage.close()
+        self.camera_manager.shutdown()
 
 
 def _invoke_server_handler(
@@ -3380,7 +3458,7 @@ class TestCatalogEngineAndFeedCategories(unittest.TestCase):
             self.assertEqual(added["feed_category"], "live_on")
             self.assertEqual(set(added["camera"].keys()), EXPECTED_API_CAMERA_KEYS)
         finally:
-            inproc_srv.camera_manager.shutdown()
+            inproc_srv.close()
 
         # --- Part B: Vercel api/index.py Cloud Mode refresh & status endpoints ---
         api_path = CAM_DASHBOARD_DIR / "api" / "index.py"
@@ -3573,6 +3651,536 @@ class TestCatalogEngineAndFeedCategories(unittest.TestCase):
             self.assertIsNone(perm_snap["disabled_reason"])
         finally:
             mgr.shutdown()
+
+
+class TestHybridTrafficAndPeopleCounter(unittest.TestCase):
+    """Focused tests for Hybrid Traffic & People Counter (tracker, SQLite windows, REST, Vercel Cloud Mode, UI)."""
+
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.tmp_root = Path(self._tmpdir.name)
+        self.data_dir = self.tmp_root / "data"
+        self.data_file = self.data_dir / "cameras.json"
+        self.db_file = self.data_dir / "analytics.db"
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+    def test_line_crossing_tracker_directions_invert_no_double_count_toggles_and_refine_class(self) -> None:
+        line = {"x1": 0.15, "y1": 0.55, "x2": 0.85, "y2": 0.55}
+
+        # 1. Directional IN/OUT both ways + no double-counting the same track ID
+        tracker = traffic_analytics.LineCrossingTracker(
+            line=line,
+            invert_direction=False,
+            count_people=True,
+            count_vehicles=True,
+            estimate_subtypes=False,
+        )
+        # Frame 1: car above line (y=0.45 -> side -1) and person below line (y=0.65 -> side +1)
+        ev1, tr1 = tracker.update(
+            [
+                {"obj_class": "car", "confidence": 0.91, "bbox": [0.25, 0.40, 0.37, 0.50]},
+                {"obj_class": "person", "confidence": 0.88, "bbox": [0.60, 0.60, 0.66, 0.70]},
+            ]
+        )
+        self.assertEqual(ev1, [])
+        self.assertEqual(len(tr1), 2)
+        car_tid = next(t["id"] for t in tr1 if t["obj_class"] == "car")
+        person_tid = next(t["id"] for t in tr1 if t["obj_class"] == "person")
+
+        # Frame 2: car crosses downward (-1 -> +1 => "in"); person crosses upward (+1 -> -1 => "out")
+        ev2, tr2 = tracker.update(
+            [
+                {"obj_class": "car", "confidence": 0.92, "bbox": [0.25, 0.58, 0.37, 0.68]},
+                {"obj_class": "person", "confidence": 0.89, "bbox": [0.60, 0.42, 0.66, 0.52]},
+            ]
+        )
+        self.assertEqual(len(ev2), 2)
+        by_tid = {e["track_id"]: e for e in ev2}
+        self.assertEqual(by_tid[car_tid]["direction"], "in")
+        self.assertEqual(by_tid[car_tid]["obj_class"], "car")
+        self.assertEqual(by_tid[person_tid]["direction"], "out")
+        self.assertEqual(by_tid[person_tid]["obj_class"], "person")
+        self.assertTrue(all(t["crossed"] for t in tr2))
+
+        # Frame 3: same track IDs cross back over the line -> MUST NOT double-count
+        ev3, _ = tracker.update(
+            [
+                {"obj_class": "car", "confidence": 0.90, "bbox": [0.25, 0.42, 0.37, 0.52]},
+                {"obj_class": "person", "confidence": 0.87, "bbox": [0.60, 0.60, 0.66, 0.70]},
+            ]
+        )
+        self.assertEqual(ev3, [], "A track ID that already crossed must never be double-counted")
+
+        # 2. invert_direction=True flips IN <-> OUT cleanly
+        inv_tracker = traffic_analytics.LineCrossingTracker(
+            line=line,
+            invert_direction=True,
+            estimate_subtypes=False,
+        )
+        inv_tracker.update(
+            [
+                {"obj_class": "truck", "confidence": 0.85, "bbox": [0.20, 0.40, 0.36, 0.50]},
+                {"obj_class": "person", "confidence": 0.84, "bbox": [0.55, 0.60, 0.61, 0.70]},
+            ]
+        )
+        inv_events, _ = inv_tracker.update(
+            [
+                {"obj_class": "truck", "confidence": 0.86, "bbox": [0.20, 0.58, 0.36, 0.68]},
+                {"obj_class": "person", "confidence": 0.84, "bbox": [0.55, 0.42, 0.61, 0.52]},
+            ]
+        )
+        inv_by_cls = {e["obj_class"]: e["direction"] for e in inv_events}
+        self.assertEqual(inv_by_cls["truck"], "out")
+        self.assertEqual(inv_by_cls["person"], "in")
+
+        # 3. count_people / count_vehicles toggles independently filter crossings
+        people_only = traffic_analytics.LineCrossingTracker(
+            line=line, count_people=True, count_vehicles=False
+        )
+        people_only.update(
+            [
+                {"obj_class": "car", "confidence": 0.9, "bbox": [0.20, 0.40, 0.32, 0.50]},
+                {"obj_class": "person", "confidence": 0.9, "bbox": [0.50, 0.40, 0.56, 0.50]},
+            ]
+        )
+        ev_po, tr_po = people_only.update(
+            [
+                {"obj_class": "car", "confidence": 0.9, "bbox": [0.20, 0.58, 0.32, 0.68]},
+                {"obj_class": "person", "confidence": 0.9, "bbox": [0.50, 0.58, 0.56, 0.68]},
+            ]
+        )
+        self.assertEqual([e["obj_class"] for e in ev_po], ["person"])
+        self.assertEqual([t["obj_class"] for t in tr_po], ["person"])
+
+        veh_only = traffic_analytics.LineCrossingTracker(
+            line=line, count_people=False, count_vehicles=True, estimate_subtypes=False
+        )
+        veh_only.update(
+            [
+                {"obj_class": "car", "confidence": 0.9, "bbox": [0.20, 0.40, 0.32, 0.50]},
+                {"obj_class": "person", "confidence": 0.9, "bbox": [0.50, 0.40, 0.56, 0.50]},
+            ]
+        )
+        ev_vo, tr_vo = veh_only.update(
+            [
+                {"obj_class": "car", "confidence": 0.9, "bbox": [0.20, 0.58, 0.32, 0.68]},
+                {"obj_class": "person", "confidence": 0.9, "bbox": [0.50, 0.58, 0.56, 0.68]},
+            ]
+        )
+        self.assertEqual([e["obj_class"] for e in ev_vo], ["car"])
+        self.assertEqual([t["obj_class"] for t in tr_vo], ["car"])
+
+        # 4. refine_vehicle_class() across all 8 canonical classes + COCO subtype heuristics
+        refine = traffic_analytics.refine_vehicle_class
+        self.assertEqual(refine("person", (0.1, 0.1, 0.15, 0.3)), "person")
+        self.assertEqual(refine("suv", (0.1, 0.1, 0.25, 0.22)), "suv")
+        self.assertEqual(refine("pickup", (0.1, 0.1, 0.25, 0.22)), "pickup")
+        self.assertEqual(refine("truck", (0.1, 0.1, 0.4, 0.35)), "truck")
+        self.assertEqual(refine("bus", (0.1, 0.1, 0.5, 0.35)), "bus")
+        self.assertEqual(refine("motorcycle", (0.1, 0.1, 0.2, 0.2)), "motorbike")
+        self.assertEqual(refine("motorbike", (0.1, 0.1, 0.2, 0.2)), "motorbike")
+        self.assertEqual(refine("bicycle", (0.1, 0.1, 0.18, 0.2)), "bicycle")
+        # COCO "car" with estimate_subtypes=True:
+        # - compact/sedan aspect (~1.75) -> "car"
+        self.assertEqual(refine("car", (0.10, 0.20, 0.24, 0.28), estimate_subtypes=True), "car")
+        # - tall boxy medium-large (aspect ~1.15, area ~0.025) -> "suv"
+        self.assertEqual(refine("car", (0.10, 0.20, 0.27, 0.35), estimate_subtypes=True), "suv")
+        # - elongated tall-bed (aspect ~2.4, h=0.09, area ~0.0194) -> "pickup"
+        self.assertEqual(refine("car", (0.10, 0.20, 0.316, 0.29), estimate_subtypes=True), "pickup")
+        # - estimate_subtypes=False preserves "car" directly
+        self.assertEqual(refine("car", (0.10, 0.20, 0.27, 0.35), estimate_subtypes=False), "car")
+        # - unrelated class returns ""
+        self.assertEqual(refine("potted_plant", (0.1, 0.1, 0.2, 0.2)), "")
+
+    def test_analytics_storage_sqlite_perms_exact_rolling_windows_reset_and_24h_prune(self) -> None:
+        store = analytics_storage.AnalyticsStorage(db_file=self.db_file)
+        try:
+            # 1. Verify 0o700 dir and 0o600 SQLite file permissions
+            self.assertFalse(store.is_memory)
+            self.assertEqual(stat.S_IMODE(os.stat(self.data_dir).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.stat(self.db_file).st_mode), 0o600)
+
+            now = 1_760_000_000.0
+            # Controlled timestamps across rolling windows:
+            #   -30s  -> in 1m, 15m, 30m, 1h
+            #   -5m   -> in 15m, 30m, 1h
+            #   -20m  -> in 30m, 1h
+            #   -45m  -> in 1h only
+            #   -90m  -> outside all rolling windows (kept until >24h prune)
+            events = [
+                (-30, "in", "person"),
+                (-30, "out", "car"),
+                (-300, "in", "suv"),
+                (-300, "in", "pickup"),
+                (-1200, "out", "truck"),
+                (-1200, "in", "bicycle"),
+                (-2700, "out", "bus"),
+                (-2700, "in", "motorbike"),
+                (-5400, "in", "car"),  # -90m: must NOT appear in 1m/15m/30m/1h
+            ]
+            for idx, (offset_s, direction, cls_name) in enumerate(events, start=1):
+                store.record_crossing(
+                    "cam-road-1",
+                    direction=direction,
+                    obj_class=cls_name,
+                    confidence=0.9,
+                    track_id=idx,
+                    ts=now + offset_s,
+                )
+            # Add another camera's event to confirm isolation
+            store.record_crossing("cam-other", "in", "car", ts=now - 10)
+
+            win = store.get_window_stats("cam-road-1", now=now)
+            self.assertEqual(set(win.keys()), {"1m", "15m", "30m", "1h"})
+
+            # 1m bucket: person(in), car(out) -> in=1, out=1, total=2; people=(1,0,1), vehicles=(0,1,1)
+            w1 = win["1m"]
+            self.assertEqual((w1["in"], w1["out"], w1["total"]), (1, 1, 2))
+            self.assertEqual(w1["people"], {"in": 1, "out": 0, "total": 1})
+            self.assertEqual(w1["vehicles"], {"in": 0, "out": 1, "total": 1})
+            self.assertEqual(set(w1["by_type"].keys()), set(analytics_storage.ALL_CLASSES))
+            self.assertEqual(w1["by_type"]["person"], {"in": 1, "out": 0, "total": 1})
+            self.assertEqual(w1["by_type"]["car"], {"in": 0, "out": 1, "total": 1})
+            self.assertEqual(w1["by_type"]["suv"], {"in": 0, "out": 0, "total": 0})
+
+            # 15m bucket: + suv(in), pickup(in) -> in=3, out=1, total=4; people=(1,0,1), vehicles=(2,1,3)
+            w15 = win["15m"]
+            self.assertEqual((w15["in"], w15["out"], w15["total"]), (3, 1, 4))
+            self.assertEqual(w15["people"], {"in": 1, "out": 0, "total": 1})
+            self.assertEqual(w15["vehicles"], {"in": 2, "out": 1, "total": 3})
+            self.assertEqual(w15["by_type"]["suv"], {"in": 1, "out": 0, "total": 1})
+            self.assertEqual(w15["by_type"]["pickup"], {"in": 1, "out": 0, "total": 1})
+            self.assertEqual(w15["by_type"]["truck"], {"in": 0, "out": 0, "total": 0})
+
+            # 30m bucket: + truck(out), bicycle(in) -> in=4, out=2, total=6; vehicles=(3,2,5)
+            w30 = win["30m"]
+            self.assertEqual((w30["in"], w30["out"], w30["total"]), (4, 2, 6))
+            self.assertEqual(w30["people"], {"in": 1, "out": 0, "total": 1})
+            self.assertEqual(w30["vehicles"], {"in": 3, "out": 2, "total": 5})
+            self.assertEqual(w30["by_type"]["truck"], {"in": 0, "out": 1, "total": 1})
+            self.assertEqual(w30["by_type"]["bicycle"], {"in": 1, "out": 0, "total": 1})
+            self.assertEqual(w30["by_type"]["bus"], {"in": 0, "out": 0, "total": 0})
+
+            # 1h bucket: + bus(out), motorbike(in) -> in=5, out=3, total=8 (-90m car excluded!)
+            w1h = win["1h"]
+            self.assertEqual((w1h["in"], w1h["out"], w1h["total"]), (5, 3, 8))
+            self.assertEqual(w1h["people"], {"in": 1, "out": 0, "total": 1})
+            self.assertEqual(w1h["vehicles"], {"in": 4, "out": 3, "total": 7})
+            self.assertEqual(w1h["by_type"]["bus"], {"in": 0, "out": 1, "total": 1})
+            self.assertEqual(w1h["by_type"]["motorbike"], {"in": 1, "out": 0, "total": 1})
+            self.assertEqual(w1h["by_type"]["car"], {"in": 0, "out": 1, "total": 1})
+
+            # 2. Config persistence
+            saved_cfg = store.save_config(
+                "cam-road-1",
+                {"line": {"x1": 0.1, "y1": 0.5, "x2": 0.9, "y2": 0.5}, "invert_direction": True},
+            )
+            self.assertEqual(store.get_config("cam-road-1"), saved_cfg)
+
+            # 3. 24h pruning: 25h-old event pruned, 23h-old event kept
+            store.record_crossing("cam-prune", "in", "car", ts=now - (25 * 3600))
+            store.record_crossing("cam-prune", "out", "person", ts=now - (23 * 3600))
+            pruned = store.prune_old_events(max_age_hours=24.0, now=now)
+            self.assertEqual(pruned, 1)
+            self.assertEqual(store.count_events("cam-prune"), 1)
+
+            # 4. Reset clears only the specified camera
+            deleted = store.reset_camera("cam-road-1")
+            self.assertEqual(deleted, len(events))
+            self.assertEqual(store.count_events("cam-road-1"), 0)
+            self.assertEqual(store.count_events("cam-other"), 1)
+            self.assertEqual(store.get_window_stats("cam-road-1", now=now)["1h"]["total"], 0)
+        finally:
+            store.close()
+
+    def test_analytics_manager_and_server_rest_endpoints_and_models_traversal_blocked(self) -> None:
+        models_dir = self.tmp_root / "models"
+        models_dir.mkdir(parents=True, exist_ok=True)
+        (models_dir / "classes.json").write_text(json.dumps({"0": "person", "2": "car"}), encoding="utf-8")
+        (models_dir / "secret.txt").write_text("do-not-serve", encoding="utf-8")
+        (self.tmp_root / "outside.json").write_text('{"leak": true}', encoding="utf-8")
+
+        # Synthetic worker feeding 2 frames to AnalyticsManager without any network/ffmpeg
+        frame_step = {"n": 0}
+
+        class _FakeWorker:
+            def get_runtime(self) -> dict[str, object]:
+                return {"state": "online", "fps": 10.0, "error": None, "transmitting": True}
+
+            def stop(self) -> None:
+                return
+
+            def wait_for_frame(self, last_seq: int, timeout: float = 0.35) -> tuple[bytes | None, int]:
+                if last_seq < 2:
+                    next_seq = last_seq + 1
+                    frame_step["n"] = next_seq
+                    return f"FRAME-{next_seq}".encode("ascii"), next_seq
+                time.sleep(0.02)
+                return None, last_seq
+
+        def _fake_detector(frame: bytes, conf: float) -> list[dict[str, object]]:
+            if frame == b"FRAME-1":
+                return [{"obj_class": "car", "confidence": 0.93, "bbox": [0.30, 0.40, 0.44, 0.50]}]
+            if frame == b"FRAME-2":
+                return [{"obj_class": "car", "confidence": 0.94, "bbox": [0.30, 0.58, 0.44, 0.68]}]
+            return []
+
+        cat_engine = public_catalog_engine.PublicCatalogEngine(
+            data_dir=self.data_dir,
+            discover_fn=lambda: [],
+            probe_fn=lambda cam: (True, 10.0, "ok"),
+        )
+        an_storage = analytics_storage.AnalyticsStorage(db_file=self.db_file)
+        inproc_srv = _InProcessDashboardServer(
+            data_file=self.data_file,
+            catalog_engine=cat_engine,
+            models_dir=models_dir,
+            analytics_storage_obj=an_storage,
+        )
+        # Replace analytics_manager with pluggable detector_fn wired to the same camera_manager + storage
+        inproc_srv.analytics_manager = traffic_analytics.AnalyticsManager(
+            camera_manager=inproc_srv.camera_manager,
+            storage=an_storage,
+            models_dir=models_dir,
+            detector_fn=_fake_detector,
+            engine_name="test_detector",
+            target_fps=25.0,
+        )
+
+        try:
+            rec = inproc_srv.storage.add_camera(
+                {
+                    "id": "cam-traffic-1",
+                    "name": "Highway Gate",
+                    "stream_url": "https://cam.example.org/highway/live.m3u8",
+                    "stream_type": "hls",
+                    "is_public": True,
+                    "enabled": True,
+                }
+            )
+            cam_id = rec["id"]
+            inproc_srv.camera_manager._workers[cam_id] = _FakeWorker()  # type: ignore[assignment]
+
+            # 1. GET /api/analytics/status
+            status, _, raw = _invoke_server_handler(inproc_srv, "GET", "/api/analytics/status")
+            self.assertEqual(status, 200)
+            st = json.loads(raw)
+            self.assertEqual(st["mode"], "local")
+            self.assertTrue(st["backend_supported"])
+            self.assertTrue(st["browser_ai_supported"])
+            self.assertEqual(st["classes"], list(analytics_storage.ALL_CLASSES))
+            self.assertIn("engines", st)
+
+            # 2. POST /api/cameras/{id}/analytics/start -> worker consumes frames and counts 1 car IN
+            status, _, raw = _invoke_server_handler(
+                inproc_srv,
+                "POST",
+                f"/api/cameras/{cam_id}/analytics/start",
+                {
+                    "line": {"x1": 0.15, "y1": 0.55, "x2": 0.85, "y2": 0.55},
+                    "invert_direction": False,
+                    "estimate_subtypes": False,
+                },
+            )
+            self.assertEqual(status, 200)
+            started = json.loads(raw)
+            self.assertTrue(started["running"])
+            self.assertEqual(started["engine"], "test_detector")
+
+            # Wait for background analytics worker to process FRAME-1 & FRAME-2
+            deadline = time.monotonic() + 3.0
+            snap = None
+            while time.monotonic() < deadline:
+                status, _, raw = _invoke_server_handler(inproc_srv, "GET", f"/api/cameras/{cam_id}/analytics")
+                self.assertEqual(status, 200)
+                snap = json.loads(raw)
+                if snap["windows"]["1m"]["total"] >= 1:
+                    break
+                time.sleep(0.03)
+
+            assert snap is not None
+            self.assertEqual(snap["camera_id"], cam_id)
+            self.assertTrue(snap["running"])
+            self.assertEqual(snap["windows"]["1m"]["in"], 1)
+            self.assertEqual(snap["windows"]["1m"]["vehicles"]["in"], 1)
+            self.assertEqual(snap["windows"]["1m"]["by_type"]["car"]["in"], 1)
+            self.assertEqual(len(snap["active_tracks"]), 1)
+
+            # 3. PUT /api/cameras/{id}/analytics/line updates line & invert_direction
+            status, _, raw = _invoke_server_handler(
+                inproc_srv,
+                "PUT",
+                f"/api/cameras/{cam_id}/analytics/line",
+                {"line": {"x1": 0.10, "y1": 0.60, "x2": 0.90, "y2": 0.60}, "invert_direction": True},
+            )
+            self.assertEqual(status, 200)
+            updated = json.loads(raw)
+            self.assertEqual(updated["config"]["line"]["y1"], 0.6)
+            self.assertTrue(updated["config"]["invert_direction"])
+
+            # 4. POST /api/cameras/{id}/analytics/reset clears counts
+            status, _, raw = _invoke_server_handler(inproc_srv, "POST", f"/api/cameras/{cam_id}/analytics/reset")
+            self.assertEqual(status, 200)
+            reset_res = json.loads(raw)
+            self.assertEqual(reset_res["windows"]["1h"]["total"], 0)
+
+            # 5. POST /api/cameras/{id}/analytics/stop stops background worker
+            status, _, raw = _invoke_server_handler(inproc_srv, "POST", f"/api/cameras/{cam_id}/analytics/stop")
+            self.assertEqual(status, 200)
+            stopped = json.loads(raw)
+            self.assertFalse(stopped["running"])
+
+            # 6. /models/<filename>: valid asset served, traversal & disallowed extensions strictly blocked
+            status, hdrs, raw = _invoke_server_handler(inproc_srv, "GET", "/models/classes.json")
+            self.assertEqual(status, 200)
+            self.assertIn("application/json", hdrs.get("content-type", ""))
+            self.assertEqual(json.loads(raw)["0"], "person")
+
+            for bad_path in (
+                "/models/../outside.json",
+                "/models/%2e%2e/outside.json",
+                "/models/%2e%2e%2foutside.json",
+                "/models/sub/classes.json",
+                "/models/..%5coutside.json",
+            ):
+                status, _, raw = _invoke_server_handler(inproc_srv, "GET", bad_path)
+                self.assertEqual(status, 400, f"Path traversal {bad_path} must be blocked with 400")
+                self.assertEqual(json.loads(raw)["error"], "invalid_path")
+
+            status, _, raw = _invoke_server_handler(inproc_srv, "GET", "/models/secret.txt")
+            self.assertEqual(status, 403)
+            self.assertEqual(json.loads(raw)["error"], "forbidden")
+
+            status, _, raw = _invoke_server_handler(inproc_srv, "GET", "/models/missing.onnx")
+            self.assertEqual(status, 404)
+        finally:
+            inproc_srv.camera_manager._workers.clear()
+            inproc_srv.close()
+
+    def test_vercel_cloud_analytics_status_static_serving_and_501_guards(self) -> None:
+        import importlib.util
+
+        api_path = CAM_DASHBOARD_DIR / "api" / "index.py"
+        spec = importlib.util.spec_from_file_location("camguard_vercel_api_analytics_test", api_path)
+        assert spec is not None and spec.loader is not None
+        cloud_api = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cloud_api)
+
+        # 1. GET /api/analytics/status -> Cloud Mode payload
+        status, _, raw = _invoke_vercel_handler(cloud_api.handler, "GET", "/api/analytics/status")
+        self.assertEqual(status, 200)
+        payload = json.loads(raw)
+        self.assertEqual(payload["mode"], "cloud")
+        self.assertFalse(payload["backend_supported"])
+        self.assertTrue(payload["browser_ai_supported"])
+        self.assertEqual(payload["classes"], list(analytics_storage.ALL_CLASSES))
+        self.assertEqual(payload["engines"]["active_default"], "browser_ai")
+        self.assertIn("Browser AI", payload["message"])
+
+        # 2. GET /static/traffic_counter.js served cleanly on Vercel
+        status, hdrs, raw = _invoke_vercel_handler(cloud_api.handler, "GET", "/static/traffic_counter.js")
+        self.assertEqual(status, 200)
+        self.assertIn("javascript", hdrs.get("content-type", ""))
+        self.assertIn(b"LineCrossingTracker", raw)
+
+        # 3. Server-side analytics endpoints return 501 cloud_mode on Vercel
+        for method, route in (
+            ("GET", "/api/cameras/cam1/analytics"),
+            ("POST", "/api/cameras/cam1/analytics/start"),
+            ("PUT", "/api/cameras/cam1/analytics/line"),
+        ):
+            status, _, raw = _invoke_vercel_handler(cloud_api.handler, method, route)
+            self.assertEqual(status, 501, f"{method} {route} must return 501 in Cloud Mode")
+            self.assertEqual(json.loads(raw)["error"], "cloud_mode")
+
+        # 4. Verify .gitignore ignores data/ and models/*.onnx and optional AI files exist
+        gitignore = (CAM_DASHBOARD_DIR / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn("data/", gitignore)
+        self.assertIn("models/*.onnx", gitignore)
+        self.assertTrue((CAM_DASHBOARD_DIR / "requirements-ai.txt").is_file())
+        self.assertTrue((CAM_DASHBOARD_DIR / "setup_ai.sh").is_file())
+
+    def test_frontend_analytics_syntax_ids_zero_cdn_and_safe_dom(self) -> None:
+        import re
+
+        static_dir = CAM_DASHBOARD_DIR / "static"
+        html = (static_dir / "index.html").read_text(encoding="utf-8")
+        css = (static_dir / "styles.css").read_text(encoding="utf-8")
+        app_js = (static_dir / "app.js").read_text(encoding="utf-8")
+        tc_js = (static_dir / "traffic_counter.js").read_text(encoding="utf-8")
+
+        # 1. node --check syntax validation on both app.js and traffic_counter.js
+        node_bin = shutil.which("node")
+        if node_bin:
+            for js_path in (static_dir / "app.js", static_dir / "traffic_counter.js"):
+                res = subprocess.run(
+                    [node_bin, "--check", str(js_path)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, f"node --check failed for {js_path.name}: {res.stderr}")
+
+        # 2. HTML/JS ID alignment for #analytics-modal and all qs() references
+        html_ids = set(re.findall(r'\bid="([^"]+)"', html))
+        tc_qs_ids = set(re.findall(r'\bqs\(\s*["\']([^"\']+)["\']\s*\)', tc_js))
+        app_qs_ids = set(re.findall(r'\bqs\(\s*["\']([^"\']+)["\']\s*\)', app_js))
+        self.assertEqual(sorted(tc_qs_ids - html_ids), [], "Missing HTML IDs referenced by traffic_counter.js")
+        self.assertEqual(sorted(app_qs_ids - html_ids), [], "Missing HTML IDs referenced by app.js")
+
+        required_analytics_ids = {
+            "analytics-modal",
+            "analytics-canvas",
+            "analytics-feed-img",
+            "analytics-feed-video",
+            "btn-engine-browser",
+            "btn-engine-backend",
+            "btn-analytics-toggle",
+            "btn-analytics-flip",
+            "btn-analytics-reset",
+            "btn-analytics-export",
+            "analytics-count-vehicles",
+            "analytics-count-people",
+            "analytics-confidence",
+            "analytics-breakdown-tabs",
+            "analytics-type-list",
+            "btn-focus-analytics",
+        } | {
+            f"stat-{metric}-{win}"
+            for win in ("1m", "15m", "30m", "1h")
+            for metric in ("in", "out", "total", "veh", "ppl")
+        }
+        self.assertTrue(
+            required_analytics_ids.issubset(html_ids),
+            f"Missing required analytics modal HTML IDs: {sorted(required_analytics_ids - html_ids)}",
+        )
+        self.assertIn('<script src="/static/traffic_counter.js" defer></script>', html)
+
+        # 3. Zero external CDN URLs across all static/* files
+        self.assertNotRegex(html, r'(?:src|href)\s*=\s*["\']https?://')
+        self.assertNotRegex(css, r"@import\s+|https?://")
+        self.assertNotRegex(app_js, r"https?://(?:cdn|unpkg|cdnjs|jsdelivr|fonts\.googleapis)")
+        self.assertNotRegex(tc_js, r"https?://")
+
+        # 4. Safe DOM rendering (zero unsafe sinks in traffic_counter.js; static-only innerHTML in app.js)
+        for unsafe_sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"):
+            self.assertNotIn(unsafe_sink, tc_js, f"Unsafe DOM/JS sink {unsafe_sink} found in traffic_counter.js")
+        for line in app_js.splitlines():
+            if ".innerHTML" in line:
+                rhs = line.split("=", 1)[1].strip()
+                # Every innerHTML assignment in app.js must only use "", ICONS.*, or hardcoded static literals
+                self.assertNotRegex(
+                    rhs,
+                    r"\$\{(?!ICONS\.)",
+                    f"Dynamic interpolation in app.js innerHTML: {line.strip()}",
+                )
+
+        # 5. Balanced CSS braces and CamGuardApp bridge alignment
+        self.assertEqual(css.count("{"), css.count("}"), "Unbalanced CSS braces in styles.css")
+        self.assertIn("window.CamGuardApp", app_js)
 
 
 if __name__ == "__main__":

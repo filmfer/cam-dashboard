@@ -1,0 +1,6 @@
+# Optional Local AI dependencies for CamGuard NVR 24/7 YOLO ONNX Traffic & People Counting
+# Core CamGuard NVR and Vercel Cloud Mode remain 100% Python 3 stdlib (see requirements.txt).
+# Install locally via: ./setup_ai.sh
+onnxruntime>=1.17.0
+numpy>=1.24.0
+Pillow>=10.0.0

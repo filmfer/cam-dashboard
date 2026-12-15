@@ -3,6 +3,7 @@
 
 Pure Python 3 standard library implementation exposing:
 - GET  /api/health
+- GET  /api/analytics/status
 - GET  /api/public-cameras
 - GET  /api/proxy-image?url=<encoded_url>   (SSRF-hardened public webcam media proxy)
 - GET  /api/cameras
@@ -634,7 +635,7 @@ class handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         if cors:
             self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
 
     def _send_json(
@@ -659,7 +660,7 @@ class handler(BaseHTTPRequestHandler):
     def do_OPTIONS(self) -> None:
         self.send_response(HTTPStatus.NO_CONTENT)
         self._send_common_headers(cors=True)
-        self.send_header("Allow", "GET, POST, OPTIONS")
+        self.send_header("Allow", "GET, POST, PUT, OPTIONS")
         self.send_header("Content-Length", "0")
         self.send_header("Connection", "close")
         self.end_headers()
@@ -680,6 +681,7 @@ class handler(BaseHTTPRequestHandler):
             "index.html": "text/html; charset=utf-8",
             "styles.css": "text/css; charset=utf-8",
             "app.js": "application/javascript; charset=utf-8",
+            "traffic_counter.js": "application/javascript; charset=utf-8",
         }
         content_type = allowed.get(rel_name)
         if not content_type:
@@ -709,7 +711,9 @@ class handler(BaseHTTPRequestHandler):
         if path.startswith("/static/"):
             self._serve_static(path[len("/static/"):], head_only=True)
             return
-        self.send_response(HTTPStatus.OK if path == "/api/health" else HTTPStatus.NOT_FOUND)
+        self.send_response(
+            HTTPStatus.OK if path in ("/api/health", "/api/analytics/status") else HTTPStatus.NOT_FOUND
+        )
         self._send_common_headers(cors=True)
         self.send_header("Content-Length", "0")
         self.send_header("Connection", "close")
@@ -734,6 +738,36 @@ class handler(BaseHTTPRequestHandler):
                     "ffmpeg": False,
                     "camera_count": 0,
                     "mobile_device_count": 0,
+                },
+                cache_control="no-store",
+            )
+            return
+
+        if path == "/api/analytics/status":
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "mode": "cloud",
+                    "backend_supported": False,
+                    "browser_ai_supported": True,
+                    "engines": {
+                        "active_default": "browser_ai",
+                        "yolo_onnx": {"available": False},
+                        "ultralytics": {"available": False},
+                        "motion_fallback": {"available": False},
+                    },
+                    "active_cameras": [],
+                    "classes": [
+                        "person",
+                        "car",
+                        "suv",
+                        "pickup",
+                        "truck",
+                        "bus",
+                        "motorbike",
+                        "bicycle",
+                    ],
+                    "message": "Client-side Browser AI counting runs directly on your device on Vercel Free.",
                 },
                 cache_control="no-store",
             )
@@ -780,6 +814,20 @@ class handler(BaseHTTPRequestHandler):
             )
             return
 
+        if path.startswith("/api/cameras/") and path.endswith("/analytics"):
+            self._send_json(
+                HTTPStatus.NOT_IMPLEMENTED,
+                {
+                    "error": "cloud_mode",
+                    "message": (
+                        "Server-side 24/7 counting is only available locally (./start.sh). "
+                        "Use Client-side Browser AI counting directly in your browser on Vercel Free."
+                    ),
+                },
+                cache_control="no-store",
+            )
+            return
+
         self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Route not found: {path}")
 
     def do_POST(self) -> None:
@@ -817,6 +865,23 @@ class handler(BaseHTTPRequestHandler):
             )
             return
 
+        self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Route not found: {path}")
+
+    def do_PUT(self) -> None:
+        path, _ = self._resolve_request()
+        if path.startswith("/api/cameras"):
+            self._send_json(
+                HTTPStatus.NOT_IMPLEMENTED,
+                {
+                    "error": "cloud_mode",
+                    "message": (
+                        "Server-side counting line storage is only available locally (./start.sh). "
+                        "In Cloud Mode, Browser AI settings are saved in your browser."
+                    ),
+                },
+                cache_control="no-store",
+            )
+            return
         self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Route not found: {path}")
 
     def do_DELETE(self) -> None:

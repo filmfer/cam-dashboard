@@ -524,6 +524,7 @@
           <button type="button" class="btn btn-secondary btn-sm" id="btn-focus-power">Turn On</button>
           <button type="button" class="btn btn-secondary btn-sm" id="btn-focus-revoke" hidden>Revoke Permission</button>
           <button type="button" class="btn btn-secondary btn-sm" id="btn-focus-creds">Credentials</button>
+          <button type="button" class="btn btn-analytics btn-sm" id="btn-focus-analytics" title="Open Traffic &amp; People AI Counter Studio">Count / AI</button>
           <button type="button" class="btn btn-secondary btn-sm" id="btn-focus-snapshot">Snapshot</button>
           <button type="button" class="icon-btn" id="btn-focus-native-fs" title="Browser Fullscreen" aria-label="Toggle browser fullscreen">
             <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -735,9 +736,221 @@
     </div>
   </div>
 
+  <!-- Modal: Traffic & People AI Counter Studio -->
+  <div class="modal-backdrop" id="analytics-modal" role="dialog" aria-modal="true" aria-labelledby="analytics-cam-name" hidden>
+    <div class="modal modal--analytics">
+      <div class="modal-header modal-header--compact analytics-modal-header">
+        <div class="analytics-header-left">
+          <span class="modal-icon modal-icon--analytics" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 15.5h14"/>
+              <path d="M5.5 13V9.2"/>
+              <path d="M10 13V5.5"/>
+              <path d="M14.5 13V7.6"/>
+              <circle cx="10" cy="4.2" r="1.2" fill="currentColor" stroke="none"/>
+            </svg>
+          </span>
+          <div class="analytics-header-titles">
+            <div class="analytics-header-row">
+              <h2 id="analytics-cam-name">Traffic &amp; People Counter</h2>
+              <span class="stream-type-pill" id="analytics-stream-badge">LIVE</span>
+              <span class="analytics-engine-badge" id="analytics-engine-badge">Browser AI</span>
+              <span class="analytics-fps-badge mono" id="analytics-fps-badge">Idle</span>
+            </div>
+            <p class="modal-subtitle" id="analytics-cam-meta">Draw or drag the counting line to measure IN / OUT vehicles &amp; people</p>
+          </div>
+        </div>
+        <button type="button" class="icon-btn modal-close" data-close-modal="analytics-modal" aria-label="Close Traffic Counter Studio">&times;</button>
+      </div>
+
+      <div class="modal-body analytics-modal-body">
+        <!-- Snapshot-only Camera Amber Warning Banner -->
+        <div class="analytics-snapshot-banner" id="analytics-snapshot-banner" role="alert" hidden>
+          <span class="analytics-banner-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M10 3.2L17.8 16.5H2.2L10 3.2z"/>
+              <path d="M10 8v3.8"/>
+              <circle cx="10" cy="14" r="0.8" fill="currentColor"/>
+            </svg>
+          </span>
+          <div class="analytics-banner-text">
+            <strong>Static Snapshot Camera:</strong> Directional IN / OUT crossing counts require continuous live video (<code>Live Feed (Online)</code>, RTSP, HLS, MP4, or Local Webcam). You can still position the counting line and test detection between snapshot refreshes.
+          </div>
+        </div>
+
+        <div class="analytics-studio">
+          <!-- Left Stage Column: Engine Selector + Interactive Live Canvas + Controls -->
+          <div class="analytics-stage-col">
+            <div class="analytics-engine-bar">
+              <div class="analytics-engine-group" role="group" aria-label="Counting engine mode">
+                <button type="button" class="engine-opt is-active" id="btn-engine-browser" data-engine="browser">
+                  <span class="engine-opt-title">Browser Real-Time AI</span>
+                  <span class="engine-opt-sub">Vercel Free &amp; Local</span>
+                </button>
+                <button type="button" class="engine-opt" id="btn-engine-backend" data-engine="backend">
+                  <span class="engine-opt-title">Local 24/7 Backend AI</span>
+                  <span class="engine-opt-sub">Headless SQLite 24/7</span>
+                </button>
+              </div>
+              <div class="analytics-engine-info" id="analytics-engine-info">
+                Browser Motion/Shape tracker active — drop local /models/ort.min.js + /models/yolov8n.onnx for neural-network vehicle-type accuracy.
+              </div>
+            </div>
+
+            <div class="analytics-viewport" id="analytics-viewport">
+              <img class="analytics-feed-media" id="analytics-feed-img" alt="Live camera feed for AI counting" hidden>
+              <video class="analytics-feed-media" id="analytics-feed-video" autoplay loop muted playsinline crossorigin="anonymous" hidden></video>
+              <canvas class="analytics-canvas" id="analytics-canvas" aria-label="Interactive counting line overlay"></canvas>
+
+              <div class="analytics-feed-notice" id="analytics-feed-notice" hidden></div>
+
+              <div class="analytics-feed-overlay" id="analytics-feed-overlay" hidden>
+                <p class="overlay-title" id="analytics-feed-overlay-title">Camera is Standby</p>
+                <p class="overlay-desc" id="analytics-feed-overlay-desc">Turn this camera ON to run real-time traffic &amp; people counting.</p>
+                <div class="overlay-actions">
+                  <button type="button" class="btn btn-live btn-sm" id="btn-analytics-turn-on">Turn Camera On</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="analytics-controls">
+              <div class="analytics-controls-row">
+                <button type="button" class="btn btn-live btn-sm" id="btn-analytics-toggle">Start Counting</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-analytics-flip" title="Swap IN and OUT directions across the line">Flip IN / OUT</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-analytics-reset" title="Clear all rolling counts for this camera">Reset Counts</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-analytics-export" title="Download crossing events and rolling summary as CSV">Export CSV</button>
+              </div>
+
+              <div class="analytics-controls-row analytics-controls-row--filters">
+                <label class="checkbox-row analytics-check">
+                  <input type="checkbox" id="analytics-count-vehicles" checked>
+                  <span>Count Vehicles</span>
+                </label>
+                <label class="checkbox-row analytics-check">
+                  <input type="checkbox" id="analytics-count-people" checked>
+                  <span>Count People</span>
+                </label>
+                <label class="analytics-slider-wrap" for="analytics-confidence">
+                  <span class="analytics-slider-label">Sensitivity / Confidence</span>
+                  <input type="range" id="analytics-confidence" min="0.15" max="0.85" step="0.05" value="0.35">
+                  <span class="analytics-slider-val mono" id="analytics-confidence-val">0.35</span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right Dashboard Column: KPI Pulse + 4-Window Matrix + 8-Type Breakdown + Recent Log -->
+          <div class="analytics-stats-col">
+            <div class="analytics-kpi-strip" aria-label="Live counter highlights">
+              <div class="analytics-kpi">
+                <span class="analytics-kpi-label">1m Total</span>
+                <span class="analytics-kpi-value mono" id="analytics-kpi-1m">0</span>
+              </div>
+              <div class="analytics-kpi analytics-kpi--in">
+                <span class="analytics-kpi-label">1h IN</span>
+                <span class="analytics-kpi-value mono" id="analytics-kpi-in">0</span>
+              </div>
+              <div class="analytics-kpi analytics-kpi--out">
+                <span class="analytics-kpi-label">1h OUT</span>
+                <span class="analytics-kpi-value mono" id="analytics-kpi-out">0</span>
+              </div>
+              <div class="analytics-kpi">
+                <span class="analytics-kpi-label">Active Tracks</span>
+                <span class="analytics-kpi-value mono" id="analytics-kpi-tracks">0</span>
+              </div>
+            </div>
+
+            <!-- 4-Window Rolling Matrix Table -->
+            <section class="analytics-card analytics-matrix-card" aria-label="Rolling window statistics">
+              <div class="analytics-card-head">
+                <h3>Rolling Window Totals</h3>
+                <span class="analytics-updated mono" id="analytics-last-updated">Live</span>
+              </div>
+              <div class="analytics-table-wrap">
+                <table class="analytics-table" id="analytics-window-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Metric</th>
+                      <th scope="col" class="num">1 min</th>
+                      <th scope="col" class="num">15 min</th>
+                      <th scope="col" class="num">30 min</th>
+                      <th scope="col" class="num">1 hour</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr class="row-in">
+                      <th scope="row"><span class="dir-dot dir-dot--in"></span>Total IN</th>
+                      <td class="num mono val-in" id="stat-in-1m">0</td>
+                      <td class="num mono val-in" id="stat-in-15m">0</td>
+                      <td class="num mono val-in" id="stat-in-30m">0</td>
+                      <td class="num mono val-in" id="stat-in-1h">0</td>
+                    </tr>
+                    <tr class="row-out">
+                      <th scope="row"><span class="dir-dot dir-dot--out"></span>Total OUT</th>
+                      <td class="num mono val-out" id="stat-out-1m">0</td>
+                      <td class="num mono val-out" id="stat-out-15m">0</td>
+                      <td class="num mono val-out" id="stat-out-30m">0</td>
+                      <td class="num mono val-out" id="stat-out-1h">0</td>
+                    </tr>
+                    <tr class="row-total">
+                      <th scope="row">Combined Total</th>
+                      <td class="num mono val-total" id="stat-total-1m">0</td>
+                      <td class="num mono val-total" id="stat-total-15m">0</td>
+                      <td class="num mono val-total" id="stat-total-30m">0</td>
+                      <td class="num mono val-total" id="stat-total-1h">0</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Vehicles (IN / OUT)</th>
+                      <td class="num mono val-sub" id="stat-veh-1m">0 / 0</td>
+                      <td class="num mono val-sub" id="stat-veh-15m">0 / 0</td>
+                      <td class="num mono val-sub" id="stat-veh-30m">0 / 0</td>
+                      <td class="num mono val-sub" id="stat-veh-1h">0 / 0</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">People (IN / OUT)</th>
+                      <td class="num mono val-sub" id="stat-ppl-1m">0 / 0</td>
+                      <td class="num mono val-sub" id="stat-ppl-15m">0 / 0</td>
+                      <td class="num mono val-sub" id="stat-ppl-30m">0 / 0</td>
+                      <td class="num mono val-sub" id="stat-ppl-1h">0 / 0</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            <!-- 8-Type Breakdown Card -->
+            <section class="analytics-card analytics-breakdown-card" aria-label="Vehicle and people type breakdown">
+              <div class="analytics-card-head">
+                <h3>Type Breakdown</h3>
+                <div class="segmented analytics-window-tabs" id="analytics-breakdown-tabs" role="tablist" aria-label="Breakdown time window">
+                  <button type="button" class="seg-btn mono" data-breakdown-window="1m" role="tab" aria-selected="false">1m</button>
+                  <button type="button" class="seg-btn mono" data-breakdown-window="15m" role="tab" aria-selected="false">15m</button>
+                  <button type="button" class="seg-btn mono" data-breakdown-window="30m" role="tab" aria-selected="false">30m</button>
+                  <button type="button" class="seg-btn mono is-active" data-breakdown-window="1h" role="tab" aria-selected="true">1h</button>
+                </div>
+              </div>
+              <div class="analytics-type-list" id="analytics-type-list"></div>
+            </section>
+
+            <!-- Recent Crossings Mini-Feed -->
+            <section class="analytics-card analytics-recent-card" aria-label="Recent crossings">
+              <div class="analytics-card-head">
+                <h3>Recent Crossings</h3>
+                <span class="analytics-recent-hint">Drag A / B handles to align line</span>
+              </div>
+              <div class="analytics-recent-empty" id="analytics-recent-empty">No crossings recorded yet. Click Start Counting to begin.</div>
+              <ul class="analytics-recent-list" id="analytics-recent-list" hidden></ul>
+            </section>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Notification Stack -->
   <div class="toast-container" id="toast-container" aria-live="polite" aria-atomic="false"></div>
 
   <script src="/static/app.js" defer></script>
+  <script src="/static/traffic_counter.js" defer></script>
 </body>
 </html>

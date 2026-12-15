@@ -2,6 +2,10 @@
 data/
 *.json.tmp
 
+# Local AI model weights (optional, user-supplied)
+models/*.onnx
+models/*.pt
+
 # Vercel deployment & environment secrets
 .vercel/
 .env
