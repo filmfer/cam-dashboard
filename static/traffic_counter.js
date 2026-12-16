@@ -233,6 +233,117 @@
     return normalizeClass(label);
   }
 
+  function busDominatesTruck(scoreBus, scoreTruck, confidence = 0.28) {
+    const busMin = Math.max(0.50, (Number(confidence) || 0.28) + 0.18);
+    return Number(scoreBus || 0) >= busMin && Number(scoreBus || 0) >= Number(scoreTruck || 0) * 1.45;
+  }
+
+  function resolve_coco_vehicle_class(scores, confidence = 0.28) {
+    const conf = Math.max(0, Number(confidence) || 0);
+    let sPerson = 0;
+    let sCar = 0;
+    let sMoto = 0;
+    let sBus = 0;
+    let sTruck = 0;
+
+    if (scores && typeof scores === "object") {
+      if (Array.isArray(scores) || ArrayBuffer.isView(scores)) {
+        sPerson = scores.length > 0 && Number.isFinite(Number(scores[0])) ? Math.max(0, Number(scores[0])) : 0;
+        sCar = scores.length > 2 && Number.isFinite(Number(scores[2])) ? Math.max(0, Number(scores[2])) : 0;
+        sMoto = scores.length > 3 && Number.isFinite(Number(scores[3])) ? Math.max(0, Number(scores[3])) : 0;
+        sBus = scores.length > 5 && Number.isFinite(Number(scores[5])) ? Math.max(0, Number(scores[5])) : 0;
+        sTruck = scores.length > 7 && Number.isFinite(Number(scores[7])) ? Math.max(0, Number(scores[7])) : 0;
+      } else {
+        const pick = (name, cid) => {
+          const raw =
+            scores[name] !== undefined
+              ? scores[name]
+              : scores[cid] !== undefined
+                ? scores[cid]
+                : scores[String(cid)];
+          const num = Number(raw);
+          return Number.isFinite(num) && num > 0 ? num : 0;
+        };
+        sPerson = pick("person", 0);
+        sCar = pick("car", 2);
+        sMoto = pick("motorbike", 3);
+        sBus = pick("bus", 5);
+        sTruck = pick("truck", 7);
+      }
+    }
+
+    if (Math.max(sPerson, sCar, sMoto, sBus, sTruck) < conf) return null;
+
+    const maxVeh4 = Math.max(sCar, sBus, sTruck);
+
+    // 1. Person or motorbike is the clear winner (>= confidence and higher than car/bus/truck)
+    if (sPerson >= conf && sPerson >= sMoto && sPerson > maxVeh4) {
+      return { obj_class: "person", confidence: sPerson };
+    }
+    if (sMoto >= conf && sMoto > sPerson && sMoto > maxVeh4) {
+      return { obj_class: "motorbike", confidence: sMoto };
+    }
+
+    // 2. Car clearly leads over both bus and truck
+    if (sCar >= conf && sCar > sBus && sCar > sTruck) {
+      return { obj_class: "car", confidence: sCar };
+    }
+
+    // 3. Heavy vehicles (bus vs truck) disambiguation on the same anchor box
+    if (busDominatesTruck(sBus, sTruck, conf)) {
+      return { obj_class: "bus", confidence: sBus };
+    }
+
+    if (sTruck >= conf || sBus >= conf) {
+      // Avoid classifying large SUVs/vans as trucks/buses when car score is strong
+      if (sCar >= conf && sCar >= sTruck * 0.90 && sTruck < 0.42) {
+        return { obj_class: "car", confidence: sCar };
+      }
+      return { obj_class: "truck", confidence: Math.max(sTruck, sBus * 0.90) };
+    }
+
+    if (sCar >= conf) {
+      return { obj_class: "car", confidence: sCar };
+    }
+    return null;
+  }
+
+  function resolveTrackConsensusClass(classVotes, fallbackClass = "car") {
+    if (!classVotes || typeof classVotes !== "object") return fallbackClass;
+
+    const vPerson = Math.max(0, Number(classVotes.person || 0) || 0);
+    const vMoto = Math.max(0, Number(classVotes.motorbike || 0) || 0);
+    const vCar = Math.max(0, Number(classVotes.car || 0) || 0);
+    const vBus = Math.max(0, Number(classVotes.bus || 0) || 0);
+    const vTruck = Math.max(0, Number(classVotes.truck || 0) || 0);
+
+    const busQualified = vBus > vTruck * 1.35 && vBus >= 0.55;
+
+    const effVotes = {};
+    if (vPerson > 0) effVotes.person = vPerson;
+    if (vMoto > 0) effVotes.motorbike = vMoto;
+    if (vCar > 0) effVotes.car = vCar;
+
+    if (busQualified) {
+      effVotes.bus = vBus;
+      if (vTruck > 0) effVotes.truck = vTruck;
+    } else if (vTruck > 0 || vBus > 0) {
+      effVotes.truck = vTruck + vBus;
+    }
+
+    const order = ["person", "motorbike", "car", "truck", "bus"];
+    let bestCls = fallbackClass;
+    let bestScore = -1;
+    for (let i = 0; i < order.length; i += 1) {
+      const cls = order[i];
+      if (effVotes[cls] !== undefined && effVotes[cls] > bestScore) {
+        bestScore = effVotes[cls];
+        bestCls = cls;
+      }
+    }
+    return bestCls;
+  }
+
   function makeEmptyInFrame() {
     const byType = {};
     ALL_CLASSES.forEach((cls) => {
@@ -540,13 +651,13 @@
     if ((ar < 0.72 && area < 0.068) || (ar < 0.88 && area < 0.013 && speed < 0.3)) {
       return { objClass: "person", confidence: clamp(0.62 + (0.72 - Math.min(ar, 0.72)) * 0.4, 0.55, 0.88) };
     }
-    // Bus: very large elongated body
-    if ((area >= 0.14 && ar >= 1.45) || (w >= 0.34 && h >= 0.16 && area >= 0.095)) {
-      return { objClass: "bus", confidence: 0.72 };
-    }
-    // Truck: large heavy vehicle silhouette
-    if (area >= 0.085 || (area >= 0.062 && ar >= 1.75)) {
-      return { objClass: "truck", confidence: 0.7 };
+    // Heavy vehicle: large or elongated moving silhouette defaults to truck (not bus)
+    if (
+      area >= 0.085 ||
+      (area >= 0.062 && ar >= 1.75) ||
+      (w >= 0.34 && h >= 0.16 && area >= 0.095)
+    ) {
+      return { objClass: "truck", confidence: 0.72 };
     }
     // Motorbike: compact fast mover
     if (area < 0.03 && ar >= 0.62 && ar <= 1.5 && speed >= 0.38) {
@@ -657,16 +768,13 @@
           cls = refineVehicleClass(cls, det.bbox, false);
         }
 
-        // Smooth class votes so label stabilizes cleanly
-        tr.votes[cls] = (tr.votes[cls] || 0) + 1;
-        let bestCls = cls;
-        let bestVotes = -1;
-        for (const k in tr.votes) {
-          if (tr.votes[k] > bestVotes) {
-            bestVotes = tr.votes[k];
-            bestCls = k;
-          }
+        // Confidence-weighted multi-frame consensus voting with heavy-vehicle sanity check
+        if (!tr.class_votes || typeof tr.class_votes !== "object") {
+          tr.class_votes = {};
         }
+        const voteWeight = Math.max(0.05, Number(conf) || 0.05);
+        tr.class_votes[cls] = (tr.class_votes[cls] || 0) + voteWeight;
+        const bestCls = resolveTrackConsensusClass(tr.class_votes, tr.obj_class || cls);
 
         tr.prevCx = prevCx;
         tr.prevCy = prevCy;
@@ -735,6 +843,8 @@
         }
         const id = this.nextId;
         this.nextId += 1;
+        const initialVotes = { [cls]: Math.max(0.05, Number(conf) || 0.05) };
+        const consensusCls = resolveTrackConsensusClass(initialVotes, cls);
         this.tracks.set(id, {
           id,
           bbox: det.bbox.slice(),
@@ -744,9 +854,9 @@
           prevCy: cy,
           vx: 0,
           vy: 0,
-          obj_class: cls,
+          obj_class: consensusCls,
           confidence: conf,
-          votes: { [cls]: 1 },
+          class_votes: initialVotes,
           speed: 0,
           missed: 0,
           hits: 1,
@@ -1024,6 +1134,12 @@
         if (!combined) merged.push(cur);
       }
 
+      for (let i = 0; i < merged.length; i += 1) {
+        const initial = classifyMotionGeometry(merged[i].bbox, merged[i].density, 0.25);
+        merged[i].obj_class = initial.objClass;
+        merged[i].confidence = initial.confidence;
+      }
+
       return { ok: true, tainted: false, detections: merged };
     }
   }
@@ -1039,6 +1155,52 @@
   };
 
   const TARGET_COCO_INDICES = [0, 2, 3, 5, 7];
+
+  function nmsDetections(candidates, confidence = 0.28, iouThreshold = 0.45, crossVehicleIou = 0.65) {
+    if (!Array.isArray(candidates) || candidates.length <= 1) {
+      return Array.isArray(candidates) ? candidates.map((c) => ({ ...c })) : [];
+    }
+    const ordered = candidates.slice().sort((a, b) => (b.confidence || 0) - (a.confidence || 0));
+    const kept = [];
+    for (let i = 0; i < ordered.length; i += 1) {
+      const cur = ordered[i];
+      const cCls = normalizeClass(cur.obj_class);
+      const cConf = Number(cur.confidence || 0);
+      const cIsVeh = Boolean(CLASS_META[cCls] && CLASS_META[cCls].group === "vehicles");
+      let drop = false;
+      for (let j = 0; j < kept.length; j += 1) {
+        const prev = kept[j];
+        const pCls = normalizeClass(prev.obj_class);
+        const pConf = Number(prev.confidence || 0);
+        const pIsVeh = Boolean(CLASS_META[pCls] && CLASS_META[pCls].group === "vehicles");
+        const iou = computeIoU(cur.bbox, prev.bbox);
+        if (pCls === cCls && iou > iouThreshold) {
+          drop = true;
+          break;
+        }
+        if (cIsVeh && pIsVeh && iou > crossVehicleIou) {
+          if (pCls === "bus" && cCls === "truck") {
+            if (!busDominatesTruck(pConf, cConf, confidence)) {
+              kept[j] = {
+                ...prev,
+                obj_class: "truck",
+                confidence: Math.max(cConf, pConf * 0.90)
+              };
+            }
+          } else if (pCls === "truck" && cCls === "bus") {
+            if (busDominatesTruck(cConf, pConf, confidence)) {
+              kept[j] = { ...cur };
+            }
+          }
+          drop = true;
+          break;
+        }
+      }
+      if (!drop) kept.push({ ...cur });
+      if (kept.length >= 80) break;
+    }
+    return kept;
+  }
 
   const LocalOnnxRuntime = {
     checked: false,
@@ -1250,44 +1412,55 @@
           const useCustom = Boolean(this.classNames);
 
           for (let i = 0; i < numBoxes; i += 1) {
-            let bestClsIdx = -1;
-            let bestScore = confidence;
+            let mapped = null;
+            let bestScore = 0;
 
             if (useCustom) {
+              const clsScores = { person: 0, car: 0, motorbike: 0, bus: 0, truck: 0 };
+              let anyAbove = false;
               for (let c = 0; c < numClasses; c += 1) {
                 const score = isChannelFirst ? data[(4 + c) * numBoxes + i] : data[i * channels + (4 + c)];
-                if (score > bestScore) {
-                  bestScore = score;
-                  bestClsIdx = c;
-                }
-              }
-            } else {
-              for (let k = 0; k < TARGET_COCO_INDICES.length; k += 1) {
-                const c = TARGET_COCO_INDICES[k];
-                if (c >= numClasses) continue;
-                const score = isChannelFirst ? data[(4 + c) * numBoxes + i] : data[i * channels + (4 + c)];
-                if (score > bestScore) {
-                  bestScore = score;
-                  bestClsIdx = c;
-                }
-              }
-            }
-            if (bestClsIdx < 0) continue;
-
-            let mapped = null;
-            if (useCustom) {
-              const rawName = Array.isArray(this.classNames)
-                ? this.classNames[bestClsIdx]
-                : this.classNames[String(bestClsIdx)];
-              if (rawName) {
+                if (score <= 0.01) continue;
+                const rawName = Array.isArray(this.classNames)
+                  ? this.classNames[c]
+                  : this.classNames[String(c)];
+                if (!rawName) continue;
                 const low = String(rawName).trim().toLowerCase();
                 if (low === "bicycle" || low === "bike") continue;
-                mapped = normalizeClass(rawName);
+                const canon = normalizeClass(rawName);
+                if (clsScores[canon] !== undefined && score > clsScores[canon]) {
+                  clsScores[canon] = score;
+                  if (score >= confidence) anyAbove = true;
+                }
               }
-            } else if (COCO_TO_CANONICAL[bestClsIdx]) {
-              mapped = COCO_TO_CANONICAL[bestClsIdx];
+              if (!anyAbove) continue;
+              const resolved = resolve_coco_vehicle_class(clsScores, confidence);
+              if (!resolved) continue;
+              mapped = resolved.obj_class;
+              bestScore = resolved.confidence;
+            } else {
+              const sPerson = 0 < numClasses ? (isChannelFirst ? data[4 * numBoxes + i] : data[i * channels + 4]) : 0;
+              const sCar = 2 < numClasses ? (isChannelFirst ? data[6 * numBoxes + i] : data[i * channels + 6]) : 0;
+              const sMoto = 3 < numClasses ? (isChannelFirst ? data[7 * numBoxes + i] : data[i * channels + 7]) : 0;
+              const sBus = 5 < numClasses ? (isChannelFirst ? data[9 * numBoxes + i] : data[i * channels + 9]) : 0;
+              const sTruck = 7 < numClasses ? (isChannelFirst ? data[11 * numBoxes + i] : data[i * channels + 11]) : 0;
+              if (
+                sPerson < confidence &&
+                sCar < confidence &&
+                sMoto < confidence &&
+                sBus < confidence &&
+                sTruck < confidence
+              ) {
+                continue;
+              }
+              const resolved = resolve_coco_vehicle_class(
+                { person: sPerson, car: sCar, motorbike: sMoto, bus: sBus, truck: sTruck },
+                confidence
+              );
+              if (!resolved) continue;
+              mapped = resolved.obj_class;
+              bestScore = resolved.confidence;
             }
-            if (!mapped) continue;
 
             let rawCx = isChannelFirst ? data[i] : data[i * channels];
             let rawCy = isChannelFirst ? data[numBoxes + i] : data[i * channels + 1];
@@ -1322,21 +1495,8 @@
           }
         }
 
-        // Greedy NMS
-        candidates.sort((a, b) => b.confidence - a.confidence);
-        const kept = [];
-        for (let i = 0; i < candidates.length; i += 1) {
-          const cur = candidates[i];
-          let drop = false;
-          for (let j = 0; j < kept.length; j += 1) {
-            if (computeIoU(cur.bbox, kept[j].bbox) > 0.45) {
-              drop = true;
-              break;
-            }
-          }
-          if (!drop) kept.push(cur);
-          if (kept.length >= 80) break;
-        }
+        // Class-aware greedy NMS with cross-vehicle (IoU > 0.65) bus-vs-truck dominance
+        const kept = nmsDetections(candidates, confidence, 0.45, 0.65);
 
         return { ok: true, tainted: false, detections: kept };
       } catch {

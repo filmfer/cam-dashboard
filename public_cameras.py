@@ -108,41 +108,177 @@ def _is_live_video(cam: dict[str, Any]) -> bool:
 
 
 _COUNTRY_ALIASES: dict[str, str] = {
-    "united states": "usa us america american states",
-    "united kingdom": "uk gb great britain britain england wales scotland",
-    "portugal": "pt portuguese lusitania",
-    "spain": "es espana spanish",
-    "italy": "it italia italian",
-    "france": "fr french",
-    "germany": "de deutschland german",
-    "switzerland": "ch swiss schweiz suisse",
-    "austria": "at osterreich austrian",
-    "netherlands": "nl holland dutch",
-    "belgium": "be belgique belgian",
-    "czechia": "cz czech republic czech",
-    "poland": "pl polska polish",
-    "croatia": "hr hrvatska",
-    "norway": "no norge nordic",
-    "sweden": "se sverige nordic",
-    "finland": "fi suomi nordic",
-    "iceland": "is island nordic",
-    "lithuania": "lt lietuva baltic",
-    "luxembourg": "lu luxemburg benelux",
-    "canada": "ca canadian",
-    "brazil": "br brasil",
+    "united states": "usa us america american states eua estados unidos etats unis vereinigte staaten stati uniti",
+    "united kingdom": "uk gb great britain britain england wales scotland reino unido inglaterra royaume uni vereinigtes konigreich",
+    "portugal": "pt portuguese portugues lusitania",
+    "spain": "es espana espanha espagne spanien spagna spanish espanhol",
+    "italy": "it italia italie italien italian italiano",
+    "france": "fr franca francia frankreich french frances",
+    "germany": "de deutschland alemanha alemania allemagne german alemao",
+    "switzerland": "ch swiss schweiz suisse suica suiza svizzera",
+    "austria": "at osterreich autriche austrian austriaco",
+    "netherlands": "nl holland holanda paises baixos pays bas niederlande dutch",
+    "belgium": "be belgique belgica belgien belgio belgian",
+    "czechia": "cz czech republic czech chequia tchequie tschechien",
+    "poland": "pl polska polonia pologne polen polish",
+    "croatia": "hr hrvatska croacia croatie kroatien croazia",
+    "norway": "no norge noruega norvege norwegen norvegia nordic",
+    "sweden": "se sverige suecia suede schweden svezia nordic",
+    "finland": "fi suomi finlandia finlande finnland nordic",
+    "iceland": "is island islandia islande islanda nordic",
+    "lithuania": "lt lietuva lituania lituanie litauen baltic",
+    "luxembourg": "lu luxemburg luxemburgo benelux",
+    "canada": "ca canadian canadense",
+    "brazil": "br brasil bresil brasilien brasile brazilian brasileiro",
     "chile": "cl andes",
-    "japan": "jp nippon",
+    "japan": "jp nippon japao japon giappone japanese japones",
     "nepal": "np himalaya",
     "hong kong": "hk china asia",
-    "singapore": "sg asia",
-    "united arab emirates": "uae dubai middle east",
-    "egypt": "eg africa middle east",
+    "singapore": "sg cingapura singapour singapur asia",
+    "united arab emirates": "uae dubai emirados middle east",
+    "egypt": "eg egito egipto egypte agypten africa middle east",
     "israel": "il middle east",
-    "south africa": "za africa",
-    "australia": "au oz aussie",
-    "new zealand": "nz kiwi",
-    "antarctica": "south pole polar ice",
+    "south africa": "za africa africa do sul sudafrica afrique du sud sudafrika",
+    "australia": "au oz aussie australie australien",
+    "new zealand": "nz kiwi nova zelandia nueva zelanda nouvelle zelande",
+    "antarctica": "antartida antartica south pole polar ice",
+    "space": "espaco espacio espace weltraum spazio iss earth terra orbit",
 }
+
+_REGION_ALIASES: dict[str, str] = {
+    "portugal & azores": "europe europa iberia portugal azores acores",
+    "europe": "europa",
+    "north america": "america do norte amerique du nord nordamerika",
+    "south america": "america do sul amerique du sud sudamerika",
+    "asia": "asie asien",
+    "oceania": "oceanie ozeanien",
+    "africa & middle east": "africa afrique afrika medio oriente",
+    "antarctica & arctic": "antartida antartica artico arktis polar",
+    "space / earth": "space espaco espacio espace earth terra iss orbit",
+}
+
+_CATEGORY_ALIASES: dict[str, str] = {
+    "traffic": "traffic trafego transito highway motorway autoestrada autopista autoroute autobahn autostrada road",
+    "scenic": "scenic panorama view coast",
+    "space": "space espaco espacio earth terra orbit iss",
+}
+
+_QUERY_PHRASE_ALIASES: tuple[tuple[str, str], ...] = (
+    ("nova iorque", "new york"),
+    ("reino unido", "united kingdom"),
+    ("estados unidos", "united states"),
+    ("etats unis", "united states"),
+    ("stati uniti", "united states"),
+    ("africa do sul", "south africa"),
+    ("afrique du sud", "south africa"),
+    ("nova zelandia", "new zealand"),
+    ("nueva zelanda", "new zealand"),
+    ("nouvelle zelande", "new zealand"),
+    ("paises baixos", "netherlands"),
+    ("pays bas", "netherlands"),
+    ("cidade do cabo", "cape town"),
+    ("ao vivo", "live"),
+    ("en directo", "live"),
+)
+
+_QUERY_TOKEN_ALIASES: dict[str, str] = {
+    "espanha": "spain",
+    "espana": "spain",
+    "espagne": "spain",
+    "spanien": "spain",
+    "spagna": "spain",
+    "italia": "italy",
+    "italie": "italy",
+    "italien": "italy",
+    "franca": "france",
+    "francia": "france",
+    "frankreich": "france",
+    "alemanha": "germany",
+    "alemania": "germany",
+    "allemagne": "germany",
+    "deutschland": "germany",
+    "suica": "switzerland",
+    "suiza": "switzerland",
+    "schweiz": "switzerland",
+    "suisse": "switzerland",
+    "svizzera": "switzerland",
+    "osterreich": "austria",
+    "autriche": "austria",
+    "japao": "japan",
+    "japon": "japan",
+    "giappone": "japan",
+    "nippon": "japan",
+    "brasil": "brazil",
+    "bresil": "brazil",
+    "brasilien": "brazil",
+    "acores": "azores",
+    "lisboa": "lisbon",
+    "londres": "london",
+    "europa": "europe",
+    "eua": "united states",
+    "inglaterra": "united kingdom",
+    "australia": "australia",
+    "australie": "australia",
+    "australien": "australia",
+    "canada": "canada",
+    "trafego": "traffic",
+    "transito": "traffic",
+    "praia": "beach",
+    "playa": "beach",
+    "plage": "beach",
+    "spiaggia": "beach",
+    "autoestrada": "motorway",
+    "autopista": "motorway",
+    "autoroute": "motorway",
+    "autobahn": "motorway",
+    "autostrada": "motorway",
+    "toquio": "tokyo",
+    "tokio": "tokyo",
+    "napoles": "naples",
+    "napoli": "naples",
+    "milao": "milan",
+    "milano": "milan",
+    "florenca": "florence",
+    "firenze": "florence",
+    "veneza": "venice",
+    "venezia": "venice",
+    "turim": "turin",
+    "torino": "turin",
+    "roma": "rome",
+    "genova": "genoa",
+    "munique": "munich",
+    "viena": "vienna",
+    "praga": "prague",
+    "varsovia": "warsaw",
+    "bruxelas": "brussels",
+    "zurique": "zurich",
+    "genebra": "geneva",
+    "estocolmo": "stockholm",
+    "helsinquia": "helsinki",
+    "reiquiavique": "reykjavik",
+    "espaco": "space",
+    "espacio": "space",
+    "noruega": "norway",
+    "suecia": "sweden",
+    "finlandia": "finland",
+    "islandia": "iceland",
+    "holanda": "netherlands",
+    "belgica": "belgium",
+    "polonia": "poland",
+    "croacia": "croatia",
+}
+
+_DIVERSE_COUNTRY_ORDER: list[str] = [
+    "portugal",
+    "italy",
+    "spain",
+    "austria",
+    "brazil",
+    "japan",
+    "united kingdom",
+    "united states",
+    "space",
+]
 
 _FEED_CATEGORY_ALIASES: dict[str, str] = {
     "live_on": "live_on live on online livestream video stream continuous active",
@@ -192,6 +328,7 @@ _API_TIMEOUT_SECONDS = 3.5        # Fast per-endpoint timeout to keep search sna
 _CACHE_TTL_SECONDS = 300.0        # 5 minutes for successful live API fetches
 _ERROR_CACHE_TTL_SECONDS = 60.0   # 1 minute backoff when an upstream fails
 _CALTRANS_CACHE_TTL_SECONDS = 600.0
+_AUTOSTRADE_CACHE_TTL_SECONDS = 600.0
 
 _cache_lock = threading.Lock()
 _api_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
@@ -210,34 +347,93 @@ def _normalize_text(text: str) -> str:
     return re.sub(r"\s+", " ", stripped).strip().lower()
 
 
+def _expand_query_aliases(query_norm: str) -> str:
+    """Canonicalize multilingual (EN/PT/ES/FR/DE/IT) phrases and tokens for search & routing."""
+    if not query_norm:
+        return ""
+    expanded = query_norm
+    for src_phrase, dst_phrase in _QUERY_PHRASE_ALIASES:
+        if src_phrase in expanded:
+            expanded = re.sub(rf"\b{re.escape(src_phrase)}\b", dst_phrase, expanded)
+    tokens = [tok for tok in re.split(r"[\s,/+-]+", expanded) if tok]
+    mapped_tokens: list[str] = []
+    for tok in tokens:
+        mapped = _QUERY_TOKEN_ALIASES.get(tok, tok)
+        mapped_tokens.extend(mapped.split())
+    return " ".join(mapped_tokens).strip()
+
+
+def _normalize_country_filter(country: str) -> str:
+    """Normalize optional country filter, resolving 'All'/'All Countries' and bilingual aliases."""
+    c_norm = _normalize_text(country)
+    if c_norm in ("", "all", "all countries", "worldwide"):
+        return ""
+    expanded = _expand_query_aliases(c_norm)
+    if expanded in _COUNTRY_ALIASES:
+        return expanded
+    if c_norm in _COUNTRY_ALIASES:
+        return c_norm
+    if expanded in ("uk", "gb", "britain", "great britain", "england"):
+        return "united kingdom"
+    if expanded in ("us", "usa", "america"):
+        return "united states"
+    return expanded or c_norm
+
+
 # Common bilingual / regional aliases appended to search haystack (internal only)
 _SEARCH_SYNONYMS: dict[str, str] = {
     "lisbon": "lisboa portugal tejo tagus",
     "porto": "oporto douro portugal",
-    "matosinhos": "porto oporto portugal beach coast",
-    "cascais": "lisbon lisboa portugal coast a5",
+    "matosinhos": "porto oporto portugal beach praia coast",
+    "cascais": "lisbon lisboa portugal coast beach praia a5",
+    "carcavelos": "lisbon lisboa cascais portugal beach praia surf",
+    "estoril": "lisbon lisboa cascais tamariz portugal beach praia",
+    "parede": "lisbon lisboa cascais portugal beach praia",
+    "sintra": "lisbon lisboa praia grande portugal beach surf",
+    "torres vedras": "lisbon lisboa santa cruz oeste portugal beach praia",
+    "almada": "lisbon lisboa fonte da telha caparica portugal beach praia",
+    "sesimbra": "lisbon lisboa setubal arrabida portugal beach praia",
+    "comporta": "alentejo carvalhal portugal beach praia",
+    "sines": "alentejo sao torpes portugal beach praia",
+    "aljezur": "algarve arrifana costa vicentina portugal beach praia",
+    "vila do bispo": "algarve cordoama sagres portugal beach praia",
+    "lagoa": "algarve ferragudo carvoeiro portugal beach praia",
+    "armacao de pera": "algarve silves portugal beach praia",
+    "vilamoura": "algarve quarteira loule portugal beach praia",
+    "figueira da foz": "coimbra centro portugal beach praia surf",
+    "aveiro": "torreira esmoriz ria portugal beach praia",
+    "ovar": "aveiro furadouro porto portugal beach praia",
+    "espinho": "porto oporto aveiro portugal beach praia surf",
     "angra do heroismo": "azores acores terceira island portugal",
     "ponta delgada": "azores acores sao miguel island portugal",
     "funchal": "madeira machico portugal island",
-    "porto santo": "madeira portugal island beach",
-    "nazare": "portugal giant waves praia do norte",
+    "porto santo": "madeira portugal island beach praia",
+    "nazare": "portugal giant waves praia do norte beach",
     "coimbra": "portugal centro a1",
     "braga": "portugal minho porto corridor a3",
     "setubal": "portugal lisbon region arrabida",
-    "portimao": "algarve portugal beach",
-    "albufeira": "algarve portugal beach",
+    "portimao": "algarve alvor praia da rocha portugal beach praia",
+    "albufeira": "algarve portugal beach praia",
     "faro": "algarve portugal",
-    "lagos": "algarve portugal",
-    "london": "uk united kingdom england britain",
+    "lagos": "algarve meia praia portugal beach praia",
+    "london": "londres uk united kingdom england britain",
     "cardiff": "uk united kingdom wales britain",
     "newport": "uk united kingdom wales severn",
     "rome": "roma italia italy",
-    "venice": "venezia italia italy lagoon",
-    "genoa": "genova italia italy",
-    "turin": "torino italia italy",
-    "bolzano": "bozen south tyrol dolomites italy italia",
+    "milan": "milano milao lombardy lombardia italia italy",
+    "naples": "napoli napoles campania italia italy",
+    "florence": "firenze florenca tuscany toscana italia italy",
+    "bologna": "emilia romagna italia italy",
+    "bari": "puglia apulia italia italy",
+    "venice": "venezia veneza mestre italia italy lagoon",
+    "genoa": "genova liguria italia italy",
+    "turin": "torino turim piedmont piemonte italia italy",
+    "bolzano": "bozen south tyrol alto adige dolomites italy italia",
     "verona": "italy italia veneto",
     "trento": "italy italia dolomites",
+    "barcelona": "catalonia catalunya spain espana espanha",
+    "schladming": "dachstein styria steiermark austria osterreich alps",
+    "tokyo": "toquio tokio japan japao nippon asia",
     "chamonix": "mont blanc france alps",
     "lyon": "france rhone a7",
     "bilbao": "spain espana basque country euskadi",
@@ -472,6 +668,32 @@ _CITY_COORDS: dict[str, tuple[float, float]] = {
     "porto": (41.1579, -8.6291),
     "matosinhos": (41.1820, -8.6896),
     "cascais": (38.6979, -9.4215),
+    "carcavelos": (38.6786, -9.3358),
+    "estoril": (38.7031, -9.4027),
+    "parede": (38.6870, -9.3547),
+    "sintra": (38.8139, -9.4765),
+    "torres vedras": (39.1337, -9.3834),
+    "almada": (38.5714, -9.1967),
+    "sesimbra": (38.4437, -9.1014),
+    "comporta": (38.3106, -8.7988),
+    "sines": (37.9182, -8.7988),
+    "aljezur": (37.2932, -8.8666),
+    "vila do bispo": (37.1120, -8.9380),
+    "lagoa": (37.1190, -8.5230),
+    "armacao de pera": (37.1011, -8.3607),
+    "vilamoura": (37.0748, -8.1225),
+    "figueira da foz": (40.1489, -8.8678),
+    "aveiro": (40.7610, -8.7131),
+    "ovar": (40.8744, -8.6754),
+    "espinho": (41.0079, -8.6462),
+    "barcelona": (41.3851, 2.1734),
+    "schladming": (47.3926, 13.6869),
+    "tokyo": (35.6762, 139.6503),
+    "milan": (45.4642, 9.1900),
+    "naples": (40.8518, 14.2681),
+    "florence": (43.7696, 11.2558),
+    "bologna": (44.4949, 11.3426),
+    "bari": (41.1171, 16.8719),
     "angra do heroismo": (38.6558, -27.2194),
     "ponta delgada": (37.7412, -25.6756),
     "funchal": (32.6669, -16.9241),
@@ -3941,6 +4163,444 @@ _CURATED_RAW: list[dict[str, Any]] = [
         tags='finland lapland arctic circle nordic traffic',
     ),
     # --- Verified Curated Live Video Streams (HLS & Live MP4) ---
+    # --- Portugal 1080p Coastal HLS Live Streams (MEO Beachcam — 24 live-verified feeds) ---
+    _entry(
+        'pub-live-pt-beachcam-carcavelos',
+        'Carcavelos / Lisbon — Beachcam Live (HLS)',
+        'Carcavelos',
+        'Portugal',
+        'Portugal & Azores',
+        'MEO Beachcam',
+        'https://video-auth1.iol.pt/beachcam/carcavelos/playlist.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live 1080p coastal HLS stream (MEO Beachcam)',
+        tags='portugal lisbon lisboa cascais carcavelos beach praia surf atlantic hls live video',
+        latitude=38.6786,
+        longitude=-9.3358,
+    ),
+    _entry(
+        'pub-live-pt-beachcam-tamariz',
+        'Estoril / Cascais — Praia do Tamariz Live (HLS)',
+        'Estoril',
+        'Portugal',
+        'Portugal & Azores',
+        'MEO Beachcam',
+        'https://video-auth1.iol.pt/beachcam/tamariz/playlist.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live 1080p coastal HLS stream (MEO Beachcam)',
+        tags='portugal lisbon lisboa cascais estoril tamariz beach praia surf atlantic hls live video',
+        latitude=38.7031,
+        longitude=-9.4027,
+    ),
+    _entry(
+        'pub-live-pt-beachcam-parede',
+        'Parede / Cascais — Beachcam Live (HLS)',
+        'Parede',
+        'Portugal',
+        'Portugal & Azores',
+        'MEO Beachcam',
+        'https://video-auth1.iol.pt/beachcam/parede/playlist.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live 1080p coastal HLS stream (MEO Beachcam)',
+        tags='portugal lisbon lisboa cascais parede beach praia atlantic hls live video',
+        latitude=38.6870,
+        longitude=-9.3547,
+    ),
+    _entry(
+        'pub-live-pt-beachcam-praiagrande',
+        'Praia Grande / Sintra — Beachcam Live (HLS)',
+        'Sintra',
+        'Portugal',
+        'Portugal & Azores',
+        'MEO Beachcam',
+        'https://video-auth1.iol.pt/beachcam/praiagrande/playlist.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live 1080p coastal HLS stream (MEO Beachcam)',
+        tags='portugal lisbon lisboa sintra praia grande beach surf atlantic hls live video',
+        latitude=38.8139,
+        longitude=-9.4765,
+    ),
+    _entry(
+        'pub-live-pt-beachcam-santacruz',
+        'Santa Cruz / Torres Vedras — Beachcam Live (HLS)',
+        'Torres Vedras',
+        'Portugal',
+        'Portugal & Azores',
+        'MEO Beachcam',
+        'https://video-auth1.iol.pt/beachcam/santacruz/playlist.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live 1080p coastal HLS stream (MEO Beachcam)',
+        tags='portugal lisbon lisboa oeste torres vedras santa cruz beach praia surf atlantic hls live video',
+        latitude=39.1337,
+        longitude=-9.3834,
+    ),
+    _entry(
+        'pub-live-pt-beachcam-fontedatelha',
+        'Fonte da Telha / Almada — Beachcam Live (HLS)',
+        'Almada',
+        'Portugal',
+        'Portugal & Azores',
+        'MEO Beachcam',
+        'https://video-auth1.iol.pt/beachcam/fontedatelha/playlist.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live 1080p coastal HLS stream (MEO Beachcam)',
+        tags='portugal lisbon lisboa almada caparica fonte da telha beach praia surf atlantic hls live video',
+        latitude=38.5714,
+        longitude=-9.1967,
+    ),
+    _entry(
+        'pub-live-pt-beachcam-sesimbra',
+        'Sesimbra — Bay & Beach Live (HLS)',
+        'Sesimbra',
+        'Portugal',
+        'Portugal & Azores',
+        'MEO Beachcam',
+        'https://video-auth1.iol.pt/beachcam/sesimbra/playlist.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live 1080p coastal HLS stream (MEO Beachcam)',
+        tags='portugal lisbon lisboa setubal sesimbra arrabida beach praia atlantic hls live video',
+        latitude=38.4437,
+        longitude=-9.1014,
+    ),
+    _entry(
+        'pub-live-pt-beachcam-carvalhal',
+        'Carvalhal / Comporta — Beachcam Live (HLS)',
+        'Comporta',
+        'Portugal',
+        'Portugal & Azores',
+        'MEO Beachcam',
+        'https://video-auth1.iol.pt/beachcam/carvalhal/playlist.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live 1080p coastal HLS stream (MEO Beachcam)',
+        tags='portugal alentejo comporta carvalhal beach praia surf atlantic hls live video',
+        latitude=38.3106,
+        longitude=-8.7988,
+    ),
+    _entry(
+        'pub-live-pt-beachcam-saotorpes',
+        'São Torpes / Sines — Beachcam Live (HLS)',
+        'Sines',
+        'Portugal',
+        'Portugal & Azores',
+        'MEO Beachcam',
+        'https://video-auth1.iol.pt/beachcam/saotorpes/playlist.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live 1080p coastal HLS stream (MEO Beachcam)',
+        tags='portugal alentejo sines sao torpes beach praia surf atlantic hls live video',
+        latitude=37.9182,
+        longitude=-8.7988,
+    ),
+    _entry(
+        'pub-live-pt-beachcam-arrifana',
+        'Arrifana / Aljezur — Costa Vicentina Live (HLS)',
+        'Aljezur',
+        'Portugal',
+        'Portugal & Azores',
+        'MEO Beachcam',
+        'https://video-auth1.iol.pt/beachcam/arrifana/playlist.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live 1080p coastal HLS stream (MEO Beachcam)',
+        tags='portugal algarve aljezur arrifana costa vicentina beach praia surf atlantic hls live video',
+        latitude=37.2932,
+        longitude=-8.8666,
+    ),
+    _entry(
+        'pub-live-pt-beachcam-cordoama',
+        'Cordoama / Vila do Bispo — Algarve Live (HLS)',
+        'Vila do Bispo',
+        'Portugal',
+        'Portugal & Azores',
+        'MEO Beachcam',
+        'https://video-auth1.iol.pt/beachcam/cordoama/playlist.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live 1080p coastal HLS stream (MEO Beachcam)',
+        tags='portugal algarve sagres vila do bispo cordoama costa vicentina beach praia surf atlantic hls live video',
+        latitude=37.1120,
+        longitude=-8.9380,
+    ),
+    _entry(
+        'pub-live-pt-beachcam-meiapraia',
+        'Meia Praia / Lagos — Algarve Live (HLS)',
+        'Lagos',
+        'Portugal',
+        'Portugal & Azores',
+        'MEO Beachcam',
+        'https://video-auth1.iol.pt/beachcam/meiapraia/playlist.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live 1080p coastal HLS stream (MEO Beachcam)',
+        tags='portugal algarve lagos meia praia beach surf atlantic hls live video',
+        latitude=37.1103,
+        longitude=-8.6540,
+    ),
+    _entry(
+        'pub-live-pt-beachcam-alvor',
+        'Alvor / Portimão — Algarve Live (HLS)',
+        'Portimão',
+        'Portugal',
+        'Portugal & Azores',
+        'MEO Beachcam',
+        'https://video-auth1.iol.pt/beachcam/alvor/playlist.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live 1080p coastal HLS stream (MEO Beachcam)',
+        tags='portugal algarve portimao alvor beach praia atlantic hls live video',
+        latitude=37.1228,
+        longitude=-8.5947,
+    ),
+    _entry(
+        'pub-live-pt-beachcam-praiadarocha',
+        'Praia da Rocha / Portimão — Algarve Live (HLS)',
+        'Portimão',
+        'Portugal',
+        'Portugal & Azores',
+        'MEO Beachcam',
+        'https://video-auth1.iol.pt/beachcam/praiadarocha/playlist.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live 1080p coastal HLS stream (MEO Beachcam)',
+        tags='portugal algarve portimao praia da rocha beach surf atlantic hls live video',
+        latitude=37.1168,
+        longitude=-8.5364,
+    ),
+    _entry(
+        'pub-live-pt-beachcam-ferragudo',
+        'Ferragudo / Lagoa — Algarve Live (HLS)',
+        'Lagoa',
+        'Portugal',
+        'Portugal & Azores',
+        'MEO Beachcam',
+        'https://video-auth1.iol.pt/beachcam/ferragudo/playlist.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live 1080p coastal HLS stream (MEO Beachcam)',
+        tags='portugal algarve lagoa portimao ferragudo beach praia atlantic hls live video',
+        latitude=37.1190,
+        longitude=-8.5230,
+    ),
+    _entry(
+        'pub-live-pt-beachcam-carvoeiro',
+        'Carvoeiro / Lagoa — Algarve Cliffs Live (HLS)',
+        'Lagoa',
+        'Portugal',
+        'Portugal & Azores',
+        'MEO Beachcam',
+        'https://video-auth1.iol.pt/beachcam/carvoeiro/playlist.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live 1080p coastal HLS stream (MEO Beachcam)',
+        tags='portugal algarve lagoa carvoeiro beach praia cliffs atlantic hls live video',
+        latitude=37.0970,
+        longitude=-8.4713,
+    ),
+    _entry(
+        'pub-live-pt-beachcam-armacaodepera',
+        'Armação de Pêra — Algarve Live (HLS)',
+        'Armação de Pêra',
+        'Portugal',
+        'Portugal & Azores',
+        'MEO Beachcam',
+        'https://video-auth1.iol.pt/beachcam/armacaodepera/playlist.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live 1080p coastal HLS stream (MEO Beachcam)',
+        tags='portugal algarve silves armacao de pera beach praia atlantic hls live video',
+        latitude=37.1011,
+        longitude=-8.3607,
+    ),
+    _entry(
+        'pub-live-pt-beachcam-vilamoura',
+        'Vilamoura / Algarve — Beach & Marina Live (HLS)',
+        'Vilamoura',
+        'Portugal',
+        'Portugal & Azores',
+        'MEO Beachcam',
+        'https://video-auth1.iol.pt/beachcam/vilamoura/playlist.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live 1080p coastal HLS stream (MEO Beachcam)',
+        tags='portugal algarve loule quarteira vilamoura marina beach praia atlantic hls live video',
+        latitude=37.0748,
+        longitude=-8.1225,
+    ),
+    _entry(
+        'pub-live-pt-beachcam-figueiradafoz',
+        'Figueira da Foz — Beachcam Live (HLS)',
+        'Figueira da Foz',
+        'Portugal',
+        'Portugal & Azores',
+        'MEO Beachcam',
+        'https://video-auth1.iol.pt/beachcam/figueiradafoz/playlist.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live 1080p coastal HLS stream (MEO Beachcam)',
+        tags='portugal centro coimbra figueira da foz cabedelo beach praia surf atlantic hls live video',
+        latitude=40.1489,
+        longitude=-8.8678,
+    ),
+    _entry(
+        'pub-live-pt-beachcam-torreira',
+        'Torreira / Aveiro — Beachcam Live (HLS)',
+        'Aveiro',
+        'Portugal',
+        'Portugal & Azores',
+        'MEO Beachcam',
+        'https://video-auth1.iol.pt/beachcam/torreira/playlist.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live 1080p coastal HLS stream (MEO Beachcam)',
+        tags='portugal aveiro torreira ria beach praia surf atlantic hls live video',
+        latitude=40.7610,
+        longitude=-8.7131,
+    ),
+    _entry(
+        'pub-live-pt-beachcam-furadouro',
+        'Furadouro / Ovar — Beachcam Live (HLS)',
+        'Ovar',
+        'Portugal',
+        'Portugal & Azores',
+        'MEO Beachcam',
+        'https://video-auth1.iol.pt/beachcam/furadouro/playlist.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live 1080p coastal HLS stream (MEO Beachcam)',
+        tags='portugal aveiro ovar furadouro porto beach praia surf atlantic hls live video',
+        latitude=40.8744,
+        longitude=-8.6754,
+    ),
+    _entry(
+        'pub-live-pt-beachcam-esmoriz',
+        'Esmoriz / Aveiro — Beachcam Live (HLS)',
+        'Aveiro',
+        'Portugal',
+        'Portugal & Azores',
+        'MEO Beachcam',
+        'https://video-auth1.iol.pt/beachcam/esmoriz/playlist.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live 1080p coastal HLS stream (MEO Beachcam)',
+        tags='portugal aveiro ovar esmoriz porto beach praia surf atlantic hls live video',
+        latitude=40.9557,
+        longitude=-8.6537,
+    ),
+    _entry(
+        'pub-live-pt-beachcam-espinho',
+        'Espinho / Porto — Beachcam Live (HLS)',
+        'Espinho',
+        'Portugal',
+        'Portugal & Azores',
+        'MEO Beachcam',
+        'https://video-auth1.iol.pt/beachcam/espinho/playlist.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live 1080p coastal HLS stream (MEO Beachcam)',
+        tags='portugal porto oporto aveiro espinho beach praia surf atlantic hls live video',
+        latitude=41.0079,
+        longitude=-8.6462,
+    ),
+    _entry(
+        'pub-live-pt-beachcam-matosinhos',
+        'Matosinhos / Porto — Beachcam Live (HLS)',
+        'Matosinhos',
+        'Portugal',
+        'Portugal & Azores',
+        'MEO Beachcam',
+        'https://video-auth1.iol.pt/beachcam/matosinhos/playlist.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live 1080p coastal HLS stream (MEO Beachcam)',
+        tags='portugal porto oporto matosinhos beach praia surf atlantic hls live video',
+        latitude=41.1740,
+        longitude=-8.6914,
+    ),
+    # --- Global Non-UK/US Live HLS Streams (Spain, Austria, Italy, Japan, Space) ---
+    _entry(
+        'pub-live-eu-es-catalonia-3cat',
+        '3Cat Càmeres del Temps — Catalonia Live',
+        'Barcelona',
+        'Spain',
+        'Europe',
+        '3Cat / TV3 Catalonia',
+        'https://directes-tv-int.3catdirectes.cat/live-content/beauties-hls/master.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live weather & scenic HLS stream (3Cat Catalonia)',
+        tags='spain espana espanha catalonia catalunya barcelona weather sky hls live video',
+        latitude=41.3851,
+        longitude=2.1734,
+    ),
+    _entry(
+        'pub-live-eu-at-schladming-dachstein',
+        'Schladming-Dachstein — Austrian Alps Live',
+        'Schladming',
+        'Austria',
+        'Europe',
+        'Schladming-Dachstein',
+        'https://m317.video-stream-hosting.de/gzSoftware-live/_definst_/smil:livestream.smil/playlist.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live alpine HLS stream (Schladming-Dachstein)',
+        tags='austria osterreich styria schladming dachstein alps mountain ski hls live video',
+        latitude=47.3926,
+        longitude=13.6869,
+    ),
+    _entry(
+        'pub-live-eu-it-south-tyrol-dolomites',
+        'South Tyrol / Alto Adige — Dolomites Live',
+        'Bolzano',
+        'Italy',
+        'Europe',
+        'Peer.tv South Tyrol',
+        'https://iptv.peer.biz/live/peertv-en.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live Dolomites & South Tyrol HLS stream (Peer.tv)',
+        tags='italy italia bolzano bozen south tyrol alto adige dolomites alps hls live video',
+        latitude=46.4983,
+        longitude=11.3548,
+    ),
+    _entry(
+        'pub-live-as-jp-weathernews-live',
+        'Japan — Weathernews Live Weather & Sky Cams',
+        'Tokyo',
+        'Japan',
+        'Asia',
+        'Weathernews Japan',
+        'https://rch01e-alive-hls.akamaized.net/38fb45b25cdb05a1/out/v1/4e907bfabc684a1dae10df8431a84d21/index.m3u8',
+        stream_type='hls',
+        category='scenic',
+        attribution='Official public live weather & sky camera HLS stream (Weathernews Japan)',
+        tags='japan japao nippon tokyo weather sky asia hls live video',
+        latitude=35.6762,
+        longitude=139.6503,
+    ),
+    _entry(
+        'pub-live-space-iss-earth-live',
+        'Earth from ISS — Space Live (4K/1080p HLS)',
+        'Earth Orbit',
+        'Space',
+        'Space / Earth',
+        'ISS Space Live',
+        'https://linear-1224.frequency.stream/dist/lg-uk/1224/hls/master/playlist.m3u8',
+        snapshot_url='https://cdn.star.nesdis.noaa.gov/GOES16/ABI/FD/GEOCOLOR/678x678.jpg',
+        stream_type='hls',
+        category='space',
+        attribution='Official public live Earth from ISS space HLS stream',
+        tags='space earth iss orbit planet nasa 4k 1080p hls live video',
+        latitude=None,
+        longitude=None,
+    ),
     _entry(
         'pub-live-space-nasa-tv-public',
         'NASA TV Public — Live Space & Mission Control (HLS)',
@@ -4720,8 +5380,15 @@ def _search_fields(cam: dict[str, Any]) -> dict[str, Any]:
 
     city_syn = _normalize_text(_SEARCH_SYNONYMS.get(city_norm, ""))
     country_syn = _normalize_text(_COUNTRY_ALIASES.get(country_norm, ""))
+    region_syn = _normalize_text(_REGION_ALIASES.get(region_norm, ""))
+    category_syn = _normalize_text(_CATEGORY_ALIASES.get(category_norm, ""))
     feed_syn = _normalize_text(_FEED_CATEGORY_ALIASES.get(feed_cat_norm, ""))
     stream_syn = _normalize_text(_STREAM_TYPE_ALIASES.get(stream_type_norm, ""))
+
+    # Bidirectional beach/praia synonym enrichment for coastal cams
+    extra_syn = ""
+    if "praia" in name_norm or "praia" in tags_norm or "beach" in name_norm or "beach" in tags_norm:
+        extra_syn = "beach praia playa plage spiaggia coast"
 
     # For offline_disabled cameras, avoid matching generic "live" from stream_type aliases
     if feed_cat_norm == "offline_disabled":
@@ -4742,8 +5409,11 @@ def _search_fields(cam: dict[str, Any]) -> dict[str, Any]:
                 tags_norm,
                 city_syn,
                 country_syn,
+                region_syn,
+                category_syn,
                 feed_syn,
                 stream_syn,
+                extra_syn,
             )
             if p
         )
@@ -5136,6 +5806,182 @@ def _fetch_cita_lu() -> list[dict[str, Any]]:
                 category="traffic",
                 attribution="Official public traffic camera (CITA Luxembourg)",
                 tags=f"luxembourg luxemburg motorway highway traffic {label}",
+                curated=False,
+                latitude=lat,
+                longitude=lon,
+            )
+        )
+    return results
+
+
+def _parse_italian_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip().replace(",", ".")
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+_ITALY_AUTOSTRADE_CITY_KEYWORDS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("napoli", "naples", "tangenziale di napoli", "pompei", "vesuvio", "capodichino", "casoria", "pozzuoli"), "Naples"),
+    (("milano", "milan", "lainate", "sesto san giovanni", "fiorenza", "melegnano", "cormano", "terrazzano"), "Milan"),
+    (("roma", "rome", "fiumicino", "settebagni", "san cesareo", "torrenova", "diramazione roma"), "Rome"),
+    (("firenze", "florence", "calenzano", "impruneta", "scandicci", "barberino", "prato"), "Florence"),
+    (("bologna", "casalecchio", "sasso marconi", "san lazzaro", "borgo panigale"), "Bologna"),
+    (("genova", "genoa", "voltri", "bolzaneto", "nervi", "pra", "sampierdarena"), "Genoa"),
+    (("torino", "turin", "santhia", "ivrea", "chivasso"), "Turin"),
+    (("venezia", "venice", "mestre", "marghera", "quarto d'altino"), "Venice"),
+    (("bari", "bitonto", "molfetta", "trani", "andria"), "Bari"),
+    (("verona", "peschiera", "soave"), "Verona"),
+    (("padova", "padua"), "Padua"),
+    (("bergamo", "dalmine", "seriate"), "Bergamo"),
+    (("brescia", "rovato", "palazzolo"), "Brescia"),
+    (("udine", "tarvisio", "carnia"), "Udine"),
+    (("trieste", "sistiana"), "Trieste"),
+    (("ancona", "senigallia", "loreto"), "Ancona"),
+    (("pescara", "chieti", "ortona"), "Pescara"),
+    (("salerno", "nocera", "castellammare"), "Salerno"),
+    (("caserta", "capua", "caianello"), "Caserta"),
+    (("como", "chiasso", "lomazzo"), "Como"),
+    (("varese", "gallarate", "busto arsizio"), "Varese"),
+    (("modena", "carpi", "sassuolo"), "Modena"),
+    (("parma", "fidenza"), "Parma"),
+    (("piacenza", "fiorenzuola"), "Piacenza"),
+    (("rimini", "riccione", "cattolica", "cesena"), "Rimini"),
+    (("pisa", "livorno", "viareggio", "lucca", "pistoia", "montecatini"), "Florence"),
+    (("savona", "ventimiglia", "imperia", "sanremo", "rapallo", "chiavari"), "Genoa"),
+    (("la spezia", "sarzana", "carrara"), "Genoa"),
+    (("foggia", "cerignola", "canosa"), "Bari"),
+    (("taranto", "gioia del colle"), "Bari"),
+    (("aosta", "courmayeur", "monte bianco"), "Turin"),
+)
+
+
+def _infer_italy_autostrade_city(
+    road_desc: str,
+    pub_desc: str,
+    lat: float | None,
+    lon: float | None,
+) -> str:
+    probe = _normalize_text(f"{road_desc} {pub_desc}")
+    for keywords, city_name in _ITALY_AUTOSTRADE_CITY_KEYWORDS:
+        if any(kw in probe for kw in keywords):
+            return city_name
+    if re.search(r"\ba56\b", probe):
+        return "Naples"
+    if re.search(r"\b(a51|a52|a8|a9)\b", probe):
+        return "Milan"
+    if re.search(r"\b(a90|a91|a12)\b", probe):
+        return "Rome"
+    if re.search(r"\ba11\b", probe):
+        return "Florence"
+    if re.search(r"\b(a10|a7|a26)\b", probe):
+        return "Genoa"
+    if re.search(r"\ba57\b", probe):
+        return "Venice"
+    if lat is not None and lon is not None:
+        if 40.65 <= lat <= 41.05 and 13.95 <= lon <= 14.55:
+            return "Naples"
+        if 45.30 <= lat <= 45.65 and 8.95 <= lon <= 9.45:
+            return "Milan"
+        if 41.70 <= lat <= 42.10 and 12.20 <= lon <= 12.80:
+            return "Rome"
+        if 43.65 <= lat <= 43.95 and 11.00 <= lon <= 11.50:
+            return "Florence"
+        if 44.35 <= lat <= 44.65 and 11.10 <= lon <= 11.60:
+            return "Bologna"
+        if 44.30 <= lat <= 44.55 and 8.70 <= lon <= 9.15:
+            return "Genoa"
+        if 44.95 <= lat <= 45.20 and 7.50 <= lon <= 7.85:
+            return "Turin"
+        if 45.35 <= lat <= 45.60 and 12.10 <= lon <= 12.50:
+            return "Venice"
+        if 40.95 <= lat <= 41.25 and 16.65 <= lon <= 17.05:
+            return "Bari"
+    return "Italy"
+
+
+def _fetch_autostrade_it() -> list[dict[str, Any]]:
+    """Italy Autostrade per l'Italia live MP4 motorway video cameras (~977 cams with real GPS)."""
+    data = _http_get_json(
+        "https://viabilita.autostrade.it/json/webcams.json",
+        timeout=4.5,
+        max_bytes=8_000_000,
+    )
+    webcams = data.get("webcams", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    base_media_url = "https://video.autostrade.it/video-mp4_hq/"
+    results: list[dict[str, Any]] = []
+    for idx, wc in enumerate(webcams):
+        if not isinstance(wc, dict):
+            continue
+        frames = wc.get("frames")
+        if not isinstance(frames, dict):
+            continue
+        v_obj = frames.get("V")
+        v_url = str(v_obj.get("t_url") if isinstance(v_obj, dict) else "").strip()
+        if not v_url:
+            continue
+        stream_url = v_url if v_url.startswith("https://") else f"{base_media_url}{v_url.lstrip('/')}"
+
+        snap_obj = frames.get("T") if isinstance(frames.get("T"), dict) else None
+        if not (snap_obj and str(snap_obj.get("t_url") or "").strip()):
+            snap_obj = frames.get("F_0") if isinstance(frames.get("F_0"), dict) else None
+        t_url = str(snap_obj.get("t_url") if isinstance(snap_obj, dict) else "").strip()
+        snapshot_url = (
+            (t_url if t_url.startswith("https://") else f"{base_media_url}{t_url.lstrip('/')}")
+            if t_url
+            else stream_url
+        )
+
+        lat, lon = _parse_gps(
+            _parse_italian_float(wc.get("n_crd_lat")),
+            _parse_italian_float(wc.get("n_crd_lon")),
+        )
+        road_desc = re.sub(r"\s+", " ", str(wc.get("t_des_str") or "").strip())
+        pub_desc = re.sub(r"\s+", " ", str(wc.get("t_des_pub") or "").strip())
+        city = _infer_italy_autostrade_city(road_desc, pub_desc, lat, lon)
+
+        if road_desc and pub_desc and _normalize_text(pub_desc) not in _normalize_text(road_desc):
+            detail = f"{road_desc} — {pub_desc}"
+        else:
+            detail = road_desc or pub_desc or f"Autostrade Cam {idx + 1}"
+
+        # Include km marker cleanly if available separately and not already in detail
+        km_val = str(wc.get("c_km") or wc.get("t_km") or wc.get("n_km") or "").strip()
+        if km_val and "km" not in detail.lower():
+            detail = f"{detail} (km {km_val})"
+
+        title = f"{city} — {detail}" if city != "Italy" and city.lower() not in detail.lower() else f"Italy — {detail}"
+        raw_id = str(
+            wc.get("c_cam")
+            or wc.get("id")
+            or wc.get("n_id")
+            or wc.get("t_cod_cam")
+            or v_url.rsplit("/", 1)[-1].split(".", 1)[0]
+            or idx
+        ).strip()
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", raw_id).strip("-").lower() or str(idx)
+
+        results.append(
+            _entry(
+                f"pub-it-autostrade-{slug}",
+                title,
+                city,
+                "Italy",
+                "Europe",
+                "Autostrade per l'Italia",
+                stream_url,
+                snapshot_url=snapshot_url,
+                stream_type="video",
+                category="traffic",
+                attribution="Official public live motorway MP4 video camera (Autostrade per l'Italia)",
+                tags=f"italy italia autostrade autostrada motorway highway autoestrada live video mp4 traffic {city} {road_desc} {pub_desc}",
                 curated=False,
                 latitude=lat,
                 longitude=lon,
@@ -6200,6 +7046,7 @@ def discover_all_public_cameras(
 
 
 _LIVE_VIDEO_API_KEYS: tuple[str, ...] = (
+    "autostrade_it",
     "tfl_london",
     "caltrans_ca",
     "nevada_roads_us",
@@ -6209,6 +7056,7 @@ _LIVE_VIDEO_API_KEYS: tuple[str, ...] = (
 )
 
 _ALL_LIVE_REGISTRY: dict[str, tuple[Any, float]] = {
+    "autostrade_it": (_fetch_autostrade_it, _AUTOSTRADE_CACHE_TTL_SECONDS),
     "tfl_london": (_fetch_tfl_london, _CACHE_TTL_SECONDS),
     "digitraffic_fi": (_fetch_digitraffic_fi, _CACHE_TTL_SECONDS),
     "iceland_vegagerdin": (_fetch_iceland_vegagerdin, _CACHE_TTL_SECONDS),
@@ -6258,8 +7106,9 @@ def _select_live_sources(
     *,
     live_only: bool = False,
     feed_category: str = "",
+    country_norm: str = "",
 ) -> list[tuple[str, Any, float]]:
-    """Pick relevant live open-data APIs based on region, query, live_only, and feed_category."""
+    """Pick relevant live open-data APIs based on region, query, country, live_only, and feed_category."""
     chosen_keys: list[str] = []
 
     def add(key: str) -> None:
@@ -6277,17 +7126,20 @@ def _select_live_sources(
 
     if want_live_only:
         if eff_region == "europe":
+            add("autostrade_it")
             add("tfl_london")
         elif eff_region == "north america":
             for k in ("caltrans_ca", "nevada_roads_us", "louisiana_511_us", "iowa_dot", "deldot_de"):
                 add(k)
         elif want_all or want_traffic:
             if feed_category == "live_intermittent":
+                add("autostrade_it")
                 add("tfl_london")
             for k in _LIVE_VIDEO_API_KEYS:
                 add(k)
     elif want_all and not query_norm:
         for k in (
+            "autostrade_it",
             "tfl_london",
             "caltrans_ca",
             "nevada_roads_us",
@@ -6306,6 +7158,7 @@ def _select_live_sources(
             add(k)
     elif want_traffic:
         for k in (
+            "autostrade_it",
             "tfl_london",
             "caltrans_ca",
             "nevada_roads_us",
@@ -6329,6 +7182,7 @@ def _select_live_sources(
             add(k)
     elif eff_region == "europe":
         for k in (
+            "autostrade_it",
             "tfl_london",
             "digitraffic_fi",
             "iceland_vegagerdin",
@@ -6363,16 +7217,17 @@ def _select_live_sources(
     elif eff_region == "africa & middle east":
         add("za_sanral_itraffic")
 
-    if query_norm:
+    routing_probe = " ".join(p for p in (query_norm, country_norm) if p).strip()
+    if routing_probe:
         query_routing: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
-            (("london", "uk", "england", "britain", "tfl"), ("tfl_london",)),
+            (("london", "londres", "uk", "united kingdom", "england", "britain", "tfl"), ("tfl_london",)),
             (("finland", "helsinki", "espoo", "tampere", "turku", "lapland", "suomi"), ("digitraffic_fi",)),
             (("iceland", "reykjavik", "keflavik", "akureyri"), ("iceland_vegagerdin",)),
-            (("spain", "espana", "bilbao", "basque", "euskadi", "san sebastian", "vitoria"), ("euskadi_es",)),
+            (("spain", "espana", "espanha", "bilbao", "basque", "euskadi", "san sebastian", "vitoria"), ("euskadi_es",)),
             (("lithuania", "vilnius", "kaunas", "klaipeda", "lietuva"), ("eismoinfo_lt",)),
             (("luxembourg", "luxemburg", "cita"), ("cita_lu",)),
-            (("italy", "italia", "brenner", "bolzano", "trento", "verona", "a22"), ("opendatahub_a22_it",)),
-            (("usa", "us", "united states", "america"), ("caltrans_ca", "nevada_roads_us", "louisiana_511_us", "iowa_dot", "deldot_de", "seattle_sdot", "austin_tx")),
+            (("italy", "italia", "autostrade", "autostrada", "milan", "milano", "rome", "roma", "naples", "napoli", "florence", "firenze", "bologna", "genoa", "genova", "turin", "torino", "venice", "venezia", "bari", "padua", "padova", "bergamo", "brescia", "brenner", "bolzano", "trento", "verona", "a22", "a56", "a1", "a4", "a14"), ("autostrade_it", "opendatahub_a22_it")),
+            (("usa", "us", "united states", "america", "eua"), ("caltrans_ca", "nevada_roads_us", "louisiana_511_us", "iowa_dot", "deldot_de", "seattle_sdot", "austin_tx")),
             (("california", "san francisco", "los angeles", "san diego", "sacramento", "oakland", "caltrans", "bay area", "hollywood", "orange county", "eureka", "fresno", "san luis obispo", "salinas", "stockton", "san bernardino", "sf", "la"), ("caltrans_ca",)),
             (("austin", "texas", "tx"), ("austin_tx",)),
             (("seattle", "washington", "wa", "tacoma", "bellevue", "spokane"), ("seattle_sdot",)),
@@ -6392,21 +7247,21 @@ def _select_live_sources(
             (("new zealand", "nz", "auckland", "wellington", "christchurch", "queenstown", "nzta"), ("nz_nzta",)),
             (("south africa", "cape town", "johannesburg", "pretoria", "durban", "gqeberha", "sanral", "africa"), ("za_sanral_itraffic",)),
             (("hls", "live", "video", "mp4", "stream", "livestream", "intermittent"), _LIVE_VIDEO_API_KEYS),
-            (("traffic", "highway", "motorway"), ("tfl_london", "caltrans_ca", "nevada_roads_us", "louisiana_511_us", "iowa_dot", "deldot_de", "digitraffic_fi", "austin_tx", "seattle_sdot", "ontario_511_ca", "hk_td", "au_nsw_livetraffic", "nz_nzta")),
+            (("traffic", "highway", "motorway", "autoestrada", "trafego", "transito"), ("autostrade_it", "tfl_london", "caltrans_ca", "nevada_roads_us", "louisiana_511_us", "iowa_dot", "deldot_de", "digitraffic_fi", "austin_tx", "seattle_sdot", "ontario_511_ca", "hk_td", "au_nsw_livetraffic", "nz_nzta")),
         ]
-        query_token_set = set(re.split(r"[\s,/+-]+", query_norm))
+        probe_token_set = set(re.split(r"[\s,/+-]+", routing_probe))
         matched_hint = False
         for hints, api_keys in query_routing:
-            if any((h in query_norm if " " in h else h in query_token_set) for h in hints):
+            if any((h in routing_probe if " " in h else h in probe_token_set) for h in hints):
                 matched_hint = True
                 for k in api_keys:
                     if not want_live_only or k in _LIVE_VIDEO_API_KEYS:
                         add(k)
-        if want_all and not matched_hint:
+        if want_all and query_norm and not matched_hint:
             fallback_keys = (
                 _LIVE_VIDEO_API_KEYS
                 if want_live_only
-                else ("tfl_london", "caltrans_ca", "nevada_roads_us", "louisiana_511_us", "deldot_de", "digitraffic_fi", "iceland_vegagerdin", "hk_td", "singapore_lta", "au_nsw_livetraffic", "seattle_sdot", "ontario_511_ca", "drivebc_ca")
+                else ("autostrade_it", "tfl_london", "caltrans_ca", "nevada_roads_us", "louisiana_511_us", "deldot_de", "digitraffic_fi", "iceland_vegagerdin", "hk_td", "singapore_lta", "au_nsw_livetraffic", "seattle_sdot", "ontario_511_ca", "drivebc_ca")
             )
             for k in fallback_keys:
                 add(k)
@@ -6596,6 +7451,65 @@ def _interleave_diverse(
     return out
 
 
+def _interleave_by_country(
+    cameras: list[dict[str, Any]],
+    *,
+    ordered_countries: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Country-diversified round-robin ranking: balances countries first, and providers/cities within each country."""
+    if len(cameras) <= 1:
+        return list(cameras)
+    by_country: dict[str, list[dict[str, Any]]] = {}
+    for cam in cameras:
+        ckey = _normalize_text(cam.get("country") or cam.get("region") or "world")
+        by_country.setdefault(ckey, []).append(cam)
+
+    # Inside each country, keep curated entries ahead of API entries and rotate across provider+city
+    balanced_buckets: dict[str, list[dict[str, Any]]] = {}
+    for ckey, items in by_country.items():
+        cur = [c for c in items if c.get("_curated")]
+        api = [c for c in items if not c.get("_curated")]
+        cur_div = _interleave_diverse(
+            cur,
+            key_fn=lambda c: (_normalize_text(c.get("provider", "")), _normalize_text(c.get("city", ""))),
+        )
+        api_div = _interleave_diverse(
+            api,
+            key_fn=lambda c: (_normalize_text(c.get("provider", "")), _normalize_text(c.get("city", ""))),
+        )
+        balanced_buckets[ckey] = cur_div + api_div
+
+    keys = [k for k in (ordered_countries or _DIVERSE_COUNTRY_ORDER) if k in balanced_buckets]
+    for k in balanced_buckets:
+        if k not in keys:
+            keys.append(k)
+
+    out: list[dict[str, Any]] = []
+    while any(balanced_buckets.values()):
+        for k in keys:
+            bucket = balanced_buckets.get(k)
+            if bucket:
+                out.append(bucket.pop(0))
+    return out
+
+
+def _compute_country_facets(cameras: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return sorted [{'name': country, 'count': n}, ...] descending by count."""
+    counts: dict[str, int] = {}
+    display_names: dict[str, str] = {}
+    for cam in cameras:
+        raw_country = str(cam.get("country") or "").strip()
+        if not raw_country:
+            continue
+        norm = _normalize_text(raw_country)
+        if not norm:
+            continue
+        counts[norm] = counts.get(norm, 0) + 1
+        display_names.setdefault(norm, raw_country)
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], display_names[kv[0]].lower()))
+    return [{"name": display_names[k], "count": cnt} for k, cnt in ranked]
+
+
 def _is_camera_visible(
     cam: dict[str, Any],
     *,
@@ -6624,12 +7538,13 @@ def search_public_cameras(
     feed_category: str = "",
     include_disabled: bool = False,
     extra_cameras: list[dict[str, Any]] | None = None,
+    country: str = "",
 ) -> dict[str, Any]:
     """Search curated verified public cameras + live free open-data APIs + persisted catalog.
 
     Args:
-        query: Tokenized, accent-insensitive, alias-aware search across name, city,
-            country, region, provider, category, feed_category, and stream_type.
+        query: Tokenized, accent-insensitive, bilingual alias-aware search across name,
+            city, country, region, provider, category, feed_category, and stream_type.
         region: Optional region name from `list_regions()` ("" or "All" for all,
             "Live Video" for continuous HLS/MJPEG/MP4 livestreams only,
             "Traffic" for official traffic cameras worldwide).
@@ -6644,9 +7559,10 @@ def search_public_cameras(
         extra_cameras: Optional list of cameras (e.g. from `PublicCatalogEngine.get_merged_cameras()`)
             whose health status overlays matching curated/API entries and whose newly discovered
             cameras are included in search results.
+        country: Optional country filter (e.g. `"Portugal"`, `"Italy"`, `"Japan"`).
 
     Returns:
-        Dictionary with `cameras`, `regions`, `total`, `live_video_count`,
+        Dictionary with `cameras`, `regions`, `countries`, `total`, `live_video_count`,
         `feed_category_counts`, `sources`, and `windy_configured`.
     """
     try:
@@ -6654,9 +7570,11 @@ def search_public_cameras(
     except (TypeError, ValueError):
         clamped_limit = 60
 
-    query_norm = _normalize_text(query)
+    raw_query_norm = _normalize_text(query)
+    query_norm = _expand_query_aliases(raw_query_norm)
     query_tokens = [tok for tok in re.split(r"[\s,/+-]+", query_norm) if tok]
     region_norm = _normalize_text(region)
+    country_norm = _normalize_country_filter(country)
     feed_cat_filter = _normalize_feed_category_filter(feed_category)
     effective_live_only = bool(live_only) or region_norm == "live video"
     effective_region = "" if region_norm in ("all", "live video") else region_norm
@@ -6670,6 +7588,7 @@ def search_public_cameras(
             query_norm,
             live_only=effective_live_only,
             feed_category=feed_cat_filter,
+            country_norm=country_norm,
         )
         if plan:
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(14, len(plan))) as pool:
@@ -6736,65 +7655,50 @@ def search_public_cameras(
     api_live = [c for c in api_plus_extra if _is_live_video(c)]
     api_snap = [c for c in api_plus_extra if not _is_live_video(c)]
 
-    if not query_tokens and not effective_region:
-        curated_live_diverse = _interleave_diverse(
-            curated_live,
-            key_fn=lambda c: (c["region"], c["provider"]),
-            ordered_keys=[
-                ("Space / Earth", "NASA Public Media"),
-                ("Europe", "Transport for London (TfL)"),
-                ("South America", "Motiva Rodovias (CCR RioSP)"),
-            ],
+    if not query_tokens and not country_norm and not effective_region:
+        live_diverse = _interleave_by_country(
+            curated_live + api_live,
+            ordered_countries=_DIVERSE_COUNTRY_ORDER,
         )
-        api_live_diverse = _interleave_diverse(
-            api_live,
-            key_fn=lambda c: (c["country"], c["provider"]),
-        )
-        curated_snap_non_traffic = _interleave_diverse(
+        snap_non_traffic = _interleave_by_country(
             [c for c in curated_snap if c.get("category") != "traffic"],
-            key_fn=lambda c: c["region"],
-            ordered_keys=_GEO_REGIONS,
+            ordered_countries=_DIVERSE_COUNTRY_ORDER,
         )
-        curated_snap_traffic = _interleave_diverse(
-            [c for c in curated_snap if c.get("category") == "traffic"],
-            key_fn=lambda c: c["country"],
+        snap_traffic = _interleave_by_country(
+            [c for c in curated_snap if c.get("category") == "traffic"] + api_snap,
+            ordered_countries=_DIVERSE_COUNTRY_ORDER,
         )
-        curated_snap_blended: list[dict[str, Any]] = []
+        snap_blended: list[dict[str, Any]] = []
         i_nt = i_tr = 0
-        while i_nt < len(curated_snap_non_traffic) or i_tr < len(curated_snap_traffic):
+        while i_nt < len(snap_non_traffic) or i_tr < len(snap_traffic):
             for _ in range(2):
-                if i_nt < len(curated_snap_non_traffic):
-                    curated_snap_blended.append(curated_snap_non_traffic[i_nt])
+                if i_nt < len(snap_non_traffic):
+                    snap_blended.append(snap_non_traffic[i_nt])
                     i_nt += 1
-            if i_tr < len(curated_snap_traffic):
-                curated_snap_blended.append(curated_snap_traffic[i_tr])
+            if i_tr < len(snap_traffic):
+                snap_blended.append(snap_traffic[i_tr])
                 i_tr += 1
-        api_snap_diverse = _interleave_diverse(api_snap, key_fn=lambda c: c["country"])
-        candidates = curated_live_diverse + api_live_diverse + curated_snap_blended + api_snap_diverse
+        candidates = live_diverse + snap_blended
     elif not query_tokens and effective_region == "traffic":
-        curated_live_tr = _interleave_diverse(
-            [c for c in curated_live if c.get("category") == "traffic"],
-            key_fn=lambda c: (c["country"], c["provider"]),
+        live_tr = _interleave_by_country(
+            [c for c in (curated_live + api_live) if c.get("category") == "traffic"],
+            ordered_countries=_DIVERSE_COUNTRY_ORDER,
         )
-        api_live_tr = _interleave_diverse(
-            [c for c in api_live if c.get("category") == "traffic"],
-            key_fn=lambda c: (c["country"], c["provider"]),
+        snap_tr = _interleave_by_country(
+            [c for c in (curated_snap + api_snap) if c.get("category") == "traffic"],
+            ordered_countries=_DIVERSE_COUNTRY_ORDER,
         )
-        curated_snap_tr = _interleave_diverse(
-            [c for c in curated_snap if c.get("category") == "traffic"],
-            key_fn=lambda c: c["country"],
-        )
-        api_snap_tr = _interleave_diverse(
-            [c for c in api_snap if c.get("category") == "traffic"],
-            key_fn=lambda c: c["country"],
-        )
-        candidates = curated_live_tr + api_live_tr + curated_snap_tr + api_snap_tr
+        candidates = live_tr + snap_tr
     elif not query_tokens:
-        curated_live_reg = _interleave_diverse(curated_live, key_fn=lambda c: (c["country"], c["provider"]))
-        api_live_reg = _interleave_diverse(api_live, key_fn=lambda c: (c["country"], c["provider"]))
-        curated_snap_reg = _interleave_diverse(curated_snap, key_fn=lambda c: (c["country"], c.get("category", "scenic")))
-        api_snap_reg = _interleave_diverse(api_snap, key_fn=lambda c: c["country"])
-        candidates = curated_live_reg + api_live_reg + curated_snap_reg + api_snap_reg
+        live_reg = _interleave_by_country(
+            curated_live + api_live,
+            ordered_countries=_DIVERSE_COUNTRY_ORDER,
+        )
+        snap_reg = _interleave_by_country(
+            curated_snap + api_snap,
+            ordered_countries=_DIVERSE_COUNTRY_ORDER,
+        )
+        candidates = live_reg + snap_reg
     else:
         candidates = curated_enriched + api_plus_extra
 
@@ -6858,21 +7762,43 @@ def search_public_cameras(
         offline_order = [c for c in scoped if c["feed_category"] == "offline_disabled"]
         query_matched = active_order + offline_order
 
-    # Compute feed_category_counts across query + region matched set BEFORE category/disabled hiding
+    # Compute available countries across current query + region + feed_category slice BEFORE country filter
+    visible_before_country = [
+        cam
+        for cam in query_matched
+        if _is_camera_visible(
+            cam,
+            feed_cat_filter=feed_cat_filter,
+            include_disabled=include_disabled,
+        )
+    ]
+    countries_facet = _compute_country_facets(visible_before_country)
+
+    # Apply optional country filter
+    if country_norm:
+        country_matched = [
+            cam
+            for cam in query_matched
+            if _normalize_text(cam.get("country", "")) == country_norm
+        ]
+    else:
+        country_matched = query_matched
+
+    # Compute feed_category_counts across query + region + country matched set BEFORE category/disabled hiding
     feed_category_counts: dict[str, int] = {
         "live_on": 0,
         "live_intermittent": 0,
         "static_refresh": 0,
         "offline_disabled": 0,
     }
-    for cam in query_matched:
+    for cam in country_matched:
         fc = cam.get("feed_category") or classify_feed_category(cam)
         if fc in feed_category_counts:
             feed_category_counts[fc] += 1
 
     matched_raw = [
         cam
-        for cam in query_matched
+        for cam in country_matched
         if _is_camera_visible(
             cam,
             feed_cat_filter=feed_cat_filter,
@@ -6885,6 +7811,7 @@ def search_public_cameras(
     return {
         "cameras": matched_public,
         "regions": list_regions(),
+        "countries": countries_facet,
         "total": len(matched_raw),
         "live_video_count": live_video_count,
         "feed_category_counts": feed_category_counts,

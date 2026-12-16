@@ -58,6 +58,8 @@
     pendingDeleteId: null,
     pendingPermId: null,
     publicRegion: "All",
+    publicCountry: "",
+    publicCountries: [],
     publicQuery: "",
     publicLiveOnly: false,
     publicFeedCategory: "",
@@ -212,6 +214,7 @@
     // Public cameras modal
     dom.publicCamsModal = qs("public-cams-modal");
     dom.publicSearchInput = qs("public-search-input");
+    dom.publicCountryFilter = qs("public-country-filter");
     dom.publicLiveOnly = qs("public-live-only");
     dom.publicLiveOnlyWrap = qs("public-live-only-wrap");
     dom.btnPublicSearch = qs("btn-public-search");
@@ -3477,6 +3480,46 @@
     window.setTimeout(() => dom.publicSearchInput.focus(), 40);
   }
 
+  function renderPublicCountryOptions(countries) {
+    if (!dom.publicCountryFilter) return;
+    const list = Array.isArray(countries) ? countries : [];
+    state.publicCountries = list;
+    const selected = String(state.publicCountry || "");
+
+    dom.publicCountryFilter.textContent = "";
+    const allOpt = document.createElement("option");
+    allOpt.value = "";
+    allOpt.textContent = "All Countries";
+    dom.publicCountryFilter.appendChild(allOpt);
+
+    let matchedSelected = !selected;
+    list.forEach((item) => {
+      if (!item || typeof item !== "object") return;
+      const name = String(item.name || "").trim();
+      if (!name) return;
+      const count = Number(item.count || 0);
+      const opt = document.createElement("option");
+      opt.value = name;
+      opt.textContent = `${name} (${count.toLocaleString()})`;
+      if (selected && name.toLowerCase() === selected.toLowerCase()) {
+        opt.selected = true;
+        state.publicCountry = name;
+        matchedSelected = true;
+      }
+      dom.publicCountryFilter.appendChild(opt);
+    });
+
+    if (selected && !matchedSelected) {
+      const preservedOpt = document.createElement("option");
+      preservedOpt.value = selected;
+      preservedOpt.textContent = `${selected} (0)`;
+      preservedOpt.selected = true;
+      dom.publicCountryFilter.appendChild(preservedOpt);
+    }
+
+    dom.publicCountryFilter.value = state.publicCountry || "";
+  }
+
   function renderPublicRegionPills(regions) {
     const list = Array.isArray(regions) && regions.length ? regions : ["All"];
     dom.publicRegionPills.innerHTML = "";
@@ -3491,7 +3534,14 @@
       btn.textContent = region;
       btn.addEventListener("click", () => {
         const prevWasLivePill = state.publicRegion.toLowerCase() === "live video";
+        const regionChanged = state.publicRegion !== region;
         state.publicRegion = region;
+        if (regionChanged && state.publicCountry) {
+          state.publicCountry = "";
+          if (dom.publicCountryFilter) {
+            dom.publicCountryFilter.value = "";
+          }
+        }
         if (isLivePill) {
           state.publicLiveOnly = true;
           if (state.publicFeedCategory === "static_refresh" || state.publicFeedCategory === "offline_disabled") {
@@ -3623,9 +3673,23 @@
       const footer = document.createElement("div");
       footer.className = "public-card-footer";
 
-      const regionChip = document.createElement("span");
-      regionChip.className = "meta-chip";
-      regionChip.textContent = cam.region || "Worldwide";
+      const chipsWrap = document.createElement("div");
+      chipsWrap.className = "public-card-chips";
+
+      if (cam.country) {
+        const countryPill = document.createElement("span");
+        countryPill.className = "meta-chip public-country-pill";
+        countryPill.textContent = cam.country;
+        chipsWrap.appendChild(countryPill);
+      }
+
+      const regionLabel = cam.region || "Worldwide";
+      if (!cam.country || regionLabel.toLowerCase() !== String(cam.country).toLowerCase()) {
+        const regionChip = document.createElement("span");
+        regionChip.className = "meta-chip";
+        regionChip.textContent = regionLabel;
+        chipsWrap.appendChild(regionChip);
+      }
 
       const already = isPublicCamAlreadyAdded(cam);
       const addBtn = document.createElement("button");
@@ -3642,7 +3706,7 @@
         addBtn.addEventListener("click", () => addPublicCamera(cam, addBtn));
       }
 
-      footer.append(regionChip, addBtn);
+      footer.append(chipsWrap, addBtn);
       card.append(thumbWrap, body, footer);
       dom.publicCamsGrid.appendChild(card);
     });
@@ -3659,6 +3723,9 @@
     if (q) params.set("q", q);
     if (state.publicRegion && state.publicRegion !== "All") {
       params.set("region", state.publicRegion);
+    }
+    if (state.publicCountry) {
+      params.set("country", state.publicCountry);
     }
     if (state.publicFeedCategory) {
       params.set("feed_category", state.publicFeedCategory);
@@ -3705,9 +3772,13 @@
 
     syncPublicLiveOnlyUI();
     renderPublicRegionPills(regions);
+    if (Array.isArray(res.data.countries)) {
+      renderPublicCountryOptions(res.data.countries);
+    }
     const liveSummary = ` (${liveCount.toLocaleString()} live video)`;
+    const countrySummary = state.publicCountry ? ` in ${state.publicCountry}` : "";
     dom.publicResultsMeta.textContent =
-      `Showing ${cameras.length.toLocaleString()} of ${total.toLocaleString()} camera${total === 1 ? "" : "s"}${liveSummary}` +
+      `Showing ${cameras.length.toLocaleString()} of ${total.toLocaleString()} camera${total === 1 ? "" : "s"}${countrySummary}${liveSummary}` +
       (sources ? ` \u2022 Sources: ${sources}` : "");
     renderPublicCamerasGrid(cameras);
   }
@@ -4025,6 +4096,12 @@
         loadPublicCameras();
       });
     }
+    if (dom.publicCountryFilter) {
+      dom.publicCountryFilter.addEventListener("change", () => {
+        state.publicCountry = dom.publicCountryFilter.value || "";
+        loadPublicCameras();
+      });
+    }
     dom.btnPublicSearch.addEventListener("click", () => {
       state.publicQuery = dom.publicSearchInput.value;
       loadPublicCameras();
@@ -4032,7 +4109,7 @@
     dom.publicSearchInput.addEventListener("input", () => {
       state.publicQuery = dom.publicSearchInput.value;
       window.clearTimeout(state.publicSearchTimer);
-      state.publicSearchTimer = window.setTimeout(() => loadPublicCameras(), 260);
+      state.publicSearchTimer = window.setTimeout(() => loadPublicCameras(), 250);
     });
     dom.publicSearchInput.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {

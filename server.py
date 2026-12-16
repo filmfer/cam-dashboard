@@ -157,6 +157,24 @@ def _compute_feed_category_counts(cameras: list[dict[str, Any]]) -> dict[str, in
     return counts
 
 
+def _compute_country_facets_fallback(cameras: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    counts: dict[str, int] = {}
+    display: dict[str, str] = {}
+    for cam in cameras:
+        if not isinstance(cam, dict):
+            continue
+        raw = str(cam.get("country") or "").strip()
+        if not raw:
+            continue
+        key = raw.lower()
+        counts[key] = counts.get(key, 0) + 1
+        display.setdefault(key, raw)
+    return [
+        {"name": display[k], "count": cnt}
+        for k, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], display[kv[0]].lower()))
+    ]
+
+
 def _call_public_search(
     search_fn: Callable[..., dict[str, Any]],
     query: str = "",
@@ -167,12 +185,16 @@ def _call_public_search(
     include_disabled: bool = False,
     extra_cameras: list[dict[str, Any]] | None = None,
     live_apis: bool | None = None,
+    country: str = "",
 ) -> dict[str, Any]:
     """Invoke public camera search cleanly across both legacy and upgraded signatures."""
     effective_live_only = bool(live_only or region.strip().lower() == "live video")
     norm_cat = str(feed_category or "").strip().lower()
     if norm_cat not in VALID_FEED_CATEGORIES:
         norm_cat = ""
+    norm_country = str(country or "").strip()
+    if norm_country.lower() in ("all", "all countries"):
+        norm_country = ""
     effective_include_disabled = bool(include_disabled or norm_cat == "offline_disabled")
 
     params: set[str] = set()
@@ -203,6 +225,8 @@ def _call_public_search(
         kwargs["extra_cameras"] = extra_cameras
     if _supports("live_apis") and live_apis is not None:
         kwargs["live_apis"] = live_apis
+    if _supports("country"):
+        kwargs["country"] = norm_country
 
     result = dict(search_fn(**kwargs))
 
@@ -236,11 +260,26 @@ def _call_public_search(
             filtered = [c for c in filtered if not c.get("disabled") and c.get("feed_category") != "offline_disabled"]
         if not _supports("feed_category") and norm_cat:
             filtered = [c for c in filtered if c.get("feed_category") == norm_cat]
+        if "countries" not in result:
+            result["countries"] = _compute_country_facets_fallback(filtered)
+        if not _supports("country") and norm_country:
+            target_country = norm_country.lower()
+            filtered = [
+                c for c in filtered if str(c.get("country") or "").strip().lower() == target_country
+            ]
 
         result["cameras"] = filtered
-        if not _supports("live_only") or not _supports("feed_category") or not _supports("include_disabled"):
+        if (
+            not _supports("live_only")
+            or not _supports("feed_category")
+            or not _supports("include_disabled")
+            or (norm_country and not _supports("country"))
+        ):
             if len(filtered) != len(cams_list) and "total" in result:
                 result["total"] = len(filtered)
+
+    if "countries" not in result:
+        result["countries"] = []
 
     if "feed_category_counts" not in result:
         result["feed_category_counts"] = {
@@ -269,6 +308,7 @@ def _default_search_public_cameras(
     include_disabled: bool = False,
     extra_cameras: list[dict[str, Any]] | None = None,
     live_apis: bool | None = None,
+    country: str = "",
 ) -> dict[str, Any]:
     """Dynamically load and call `public_cameras.search_public_cameras`."""
     pub_mod = importlib.import_module("public_cameras")
@@ -285,6 +325,7 @@ def _default_search_public_cameras(
         include_disabled=include_disabled,
         extra_cameras=extra_cameras,
         live_apis=live_apis,
+        country=country,
     )
 
 
@@ -909,6 +950,9 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
         region = (query.get("region") or [""])[0].strip()
         if region.lower() == "all":
             region = ""
+        country = (query.get("country") or [""])[0].strip()
+        if country.lower() in ("all", "all countries"):
+            country = ""
         live_only_raw = (query.get("live_only") or [""])[0].strip().lower()
         live_only = live_only_raw in ("1", "true", "yes", "on") or region.lower() == "live video"
         feed_category = (query.get("feed_category") or [""])[0].strip().lower()
@@ -939,6 +983,7 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
                 include_disabled=include_disabled,
                 extra_cameras=extra_cameras,
                 live_apis=live_apis,
+                country=country,
             )
         except ModuleNotFoundError:
             self._send_error_json(

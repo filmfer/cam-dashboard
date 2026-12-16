@@ -637,11 +637,19 @@
               type="search"
               id="public-search-input"
               class="search-input"
-              placeholder="Search city, country, region, or provider (e.g. London, California, Las Vegas, Lisbon, Rio)..."
+              placeholder="Search city, country, region, or provider (e.g. Lisboa, Italy, Espanha, Tokyo, Rio, London)..."
               autocomplete="off"
               aria-label="Search public cameras"
             >
           </div>
+          <select
+            id="public-country-filter"
+            class="public-country-select"
+            aria-label="Filter public cameras by country"
+            title="Filter public cameras by country"
+          >
+            <option value="">All Countries</option>
+          </select>
           <label class="live-only-toggle" id="public-live-only-wrap" for="public-live-only" title="Show only continuous live video streams (HLS, MJPEG, MP4) and hide static photo snapshots">
             <input type="checkbox" id="public-live-only">
             <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>

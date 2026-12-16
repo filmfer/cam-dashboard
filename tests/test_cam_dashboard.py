@@ -1321,7 +1321,9 @@ class TestPermissionLifecycleAndPublicCams(unittest.TestCase):
         self.assertEqual(status, 200)
         pub_payload = json.loads(raw)
         self.assertGreaterEqual(pub_payload["total"], 1)
-        self.assertEqual(pub_payload["cameras"][0]["city"], "Lisbon")
+        self.assertTrue(
+            any(c["city"] == "Lisbon" or "lisbon" in c["name"].lower() for c in pub_payload["cameras"])
+        )
 
         # 3. POST /api/public-cameras/add using a local mock JPEG server + deduplication check
         valid_jpeg = camera_manager.generate_synthetic_jpeg(1)
@@ -4999,6 +5001,239 @@ class TestHybridTrafficAndPeopleCounter(unittest.TestCase):
             self.assertEqual(st, 404)
         finally:
             inproc_srv.close()
+
+
+class TestGlobalLiveSearchAndCountryFilter(unittest.TestCase):
+    """Verify expanded global non-UK/US HLS feeds, Italy Autostrade MP4 API, country facets/filtering, bilingual aliases, and diversified ranking."""
+
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self._tmpdir.name) / "data"
+        self.data_file = self.data_dir / "cameras.json"
+        self.db_file = self.data_dir / "analytics.db"
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+    def test_global_non_uk_us_hls_feeds_autostrade_it_country_filter_aliases_and_diversity(self) -> None:
+        # 1. Verify all 24 Portugal MEO Beachcam HLS cameras + 5 global non-UK/US HLS cameras
+        expected_pt_slugs = {
+            "carcavelos", "tamariz", "parede", "praiagrande", "santacruz", "fontedatelha",
+            "sesimbra", "carvalhal", "saotorpes", "arrifana", "cordoama", "meiapraia",
+            "alvor", "praiadarocha", "ferragudo", "carvoeiro", "armacaodepera", "vilamoura",
+            "figueiradafoz", "torreira", "furadouro", "esmoriz", "espinho", "matosinhos",
+        }
+        curated = public_cameras.get_curated_cameras()
+        by_id = {c["id"]: c for c in curated}
+        pt_beachcams = [
+            c for c in curated
+            if c.get("provider") == "MEO Beachcam" and c.get("country") == "Portugal"
+        ]
+        self.assertEqual(len(pt_beachcams), 24)
+        found_slugs = set()
+        for cam in pt_beachcams:
+            self.assertEqual(cam["stream_type"], "hls")
+            self.assertEqual(cam["feed_category"], "live_on")
+            self.assertEqual(cam["region"], "Portugal & Azores")
+            self.assertIsNotNone(cam["latitude"])
+            self.assertIsNotNone(cam["longitude"])
+            self.assertTrue(cam["stream_url"].startswith("https://video-auth1.iol.pt/beachcam/"))
+            self.assertTrue(cam["stream_url"].endswith("/playlist.m3u8"))
+            slug = cam["stream_url"].split("/beachcam/", 1)[1].split("/", 1)[0]
+            found_slugs.add(slug)
+        self.assertEqual(found_slugs, expected_pt_slugs)
+
+        global_hls_checks = {
+            "pub-live-eu-es-catalonia-3cat": ("Spain", "Europe", "directes-tv-int.3catdirectes.cat"),
+            "pub-live-eu-at-schladming-dachstein": ("Austria", "Europe", "m317.video-stream-hosting.de"),
+            "pub-live-eu-it-south-tyrol-dolomites": ("Italy", "Europe", "iptv.peer.biz"),
+            "pub-live-as-jp-weathernews-live": ("Japan", "Asia", "rch01e-alive-hls.akamaized.net"),
+            "pub-live-space-iss-earth-live": ("Space", "Space / Earth", "linear-1224.frequency.stream"),
+        }
+        for cid, (exp_country, exp_region, exp_host) in global_hls_checks.items():
+            self.assertIn(cid, by_id, f"Missing global HLS camera {cid}")
+            cam = by_id[cid]
+            self.assertEqual(cam["stream_type"], "hls")
+            self.assertEqual(cam["feed_category"], "live_on")
+            self.assertEqual(cam["country"], exp_country)
+            self.assertEqual(cam["region"], exp_region)
+            self.assertIn(exp_host, cam["stream_url"])
+            if exp_country == "Space":
+                self.assertIsNone(cam["latitude"])
+                self.assertIsNone(cam["longitude"])
+            else:
+                self.assertIsNotNone(cam["latitude"])
+                self.assertIsNotNone(cam["longitude"])
+
+        # 2. Verify Italy Autostrade (autostrade_it) live MP4 parser + registry membership
+        self.assertIn("autostrade_it", public_cameras._LIVE_VIDEO_API_KEYS)
+        self.assertIn("autostrade_it", public_cameras._ALL_LIVE_REGISTRY)
+        autostrade_sample = {
+            "webcams": [
+                {
+                    "c_cam": "101",
+                    "t_des_str": "A56 Tangenziale di Napoli",
+                    "t_des_pub": "km 1+800 Dir. Pozzuoli",
+                    "n_crd_lat": "40.8518",
+                    "n_crd_lon": "14.2681",
+                    "frames": {
+                        "V": {"t_url": "abc123/napoli.mp4"},
+                        "T": {"t_url": "abc123/napoli_thumb.jpg"},
+                    },
+                },
+                {
+                    "c_cam": "202",
+                    "t_des_str": "A4 Milano-Brescia",
+                    "t_des_pub": "Milano Cormano km 129+5",
+                    "n_crd_lat": 45.5416,
+                    "n_crd_lon": 9.1672,
+                    "frames": {
+                        "V": {"t_url": "/def456/milano.mp4"},
+                        "F_0": {"t_url": "def456/milano_f0.jpg"},
+                    },
+                },
+                {
+                    "c_cam": "303",
+                    "t_des_str": "A1 Milano-Napoli",
+                    "t_des_pub": "No video frame",
+                    "n_crd_lat": 41.9028,
+                    "n_crd_lon": 12.4964,
+                    "frames": {"T": {"t_url": "only_thumb.jpg"}},
+                },
+            ]
+        }
+        with mock.patch.object(public_cameras, "_http_get_json", return_value=autostrade_sample):
+            it_cams = public_cameras._fetch_autostrade_it()
+        self.assertEqual(len(it_cams), 2)
+        self.assertEqual(it_cams[0]["stream_type"], "video")
+        self.assertEqual(it_cams[0]["category"], "traffic")
+        self.assertEqual(it_cams[0]["country"], "Italy")
+        self.assertEqual(it_cams[0]["region"], "Europe")
+        self.assertEqual(it_cams[0]["city"], "Naples")
+        self.assertEqual(it_cams[0]["stream_url"], "https://video.autostrade.it/video-mp4_hq/abc123/napoli.mp4")
+        self.assertEqual(it_cams[0]["snapshot_url"], "https://video.autostrade.it/video-mp4_hq/abc123/napoli_thumb.jpg")
+        self.assertAlmostEqual(it_cams[0]["latitude"], 40.8518, places=4)
+        self.assertAlmostEqual(it_cams[0]["longitude"], 14.2681, places=4)
+        self.assertEqual(it_cams[1]["city"], "Milan")
+        self.assertEqual(it_cams[1]["stream_url"], "https://video.autostrade.it/video-mp4_hq/def456/milano.mp4")
+        self.assertEqual(it_cams[1]["snapshot_url"], "https://video.autostrade.it/video-mp4_hq/def456/milano_f0.jpg")
+
+        # 3. Verify country-diversified Live Feed (Online) top 20 results (multiple non-UK/US countries!)
+        live_on_res = public_cameras.search_public_cameras(
+            feed_category="live_on",
+            live_apis=False,
+            limit=20,
+        )
+        top20_countries = {c["country"] for c in live_on_res["cameras"]}
+        non_uk_us = top20_countries - {"United States", "United Kingdom"}
+        self.assertGreaterEqual(
+            len(non_uk_us),
+            6,
+            f"Expected >= 6 non-UK/US countries in Live Feed (Online) top 20, got {sorted(top20_countries)}",
+        )
+        for expected_c in ("Portugal", "Italy", "Spain", "Austria", "Brazil", "Japan", "Space"):
+            self.assertIn(expected_c, top20_countries)
+
+        # 4. Verify country filtering + countries facet list (sorted desc & computed BEFORE country filter)
+        all_live_countries = live_on_res["countries"]
+        self.assertIsInstance(all_live_countries, list)
+        self.assertGreaterEqual(len(all_live_countries), 7)
+        counts_seq = [item["count"] for item in all_live_countries]
+        self.assertEqual(counts_seq, sorted(counts_seq, reverse=True))
+
+        pt_live_res = public_cameras.search_public_cameras(
+            feed_category="live_on",
+            country="Portugal",
+            live_apis=False,
+            limit=60,
+        )
+        self.assertGreaterEqual(pt_live_res["total"], 24)
+        self.assertTrue(all(c["country"] == "Portugal" for c in pt_live_res["cameras"]))
+        # Countries facet list must still include other countries so dropdown remains populated!
+        self.assertEqual(pt_live_res["countries"], all_live_countries)
+
+        # 5. Verify bilingual Portuguese/Spanish/multilingual search aliases
+        alias_expectations = {
+            "espanha": "Spain",
+            "italia": "Italy",
+            "japao": "Japan",
+            "lisboa": "Portugal",
+            "brasil": "Brazil",
+            "franca": "France",
+            "alemanha": "Germany",
+            "suica": "Switzerland",
+            "londres": "United Kingdom",
+            "nova iorque": "United States",
+            "reino unido": "United Kingdom",
+            "eua": "United States",
+        }
+        for q, exp_country in alias_expectations.items():
+            res = public_cameras.search_public_cameras(query=q, live_apis=False, limit=20)
+            self.assertGreater(res["total"], 0, f"Bilingual alias query '{q}' returned 0 results")
+            self.assertTrue(
+                any(c["country"] == exp_country for c in res["cameras"]),
+                f"Expected '{exp_country}' in results for alias query '{q}', got {[c['country'] for c in res['cameras'][:5]]}",
+            )
+        praia_res = public_cameras.search_public_cameras(query="praia", live_apis=False, limit=30)
+        self.assertGreaterEqual(praia_res["total"], 20)
+        autoestrada_res = public_cameras.search_public_cameras(query="autoestrada", live_apis=False, limit=20)
+        self.assertGreater(autoestrada_res["total"], 0)
+        self.assertTrue(any(c["category"] == "traffic" for c in autoestrada_res["cameras"]))
+
+        # 6. Verify local server.py & cloud api/index.py forward ?country= and return countries facet
+        cat_engine = public_catalog_engine.PublicCatalogEngine(
+            data_dir=self.data_dir,
+            discover_fn=lambda: [],
+            probe_fn=lambda cam: (True, 10.0, "ok"),
+        )
+        an_storage = analytics_storage.AnalyticsStorage(db_file=self.db_file)
+        inproc_srv = _InProcessDashboardServer(
+            data_file=self.data_file,
+            catalog_engine=cat_engine,
+            analytics_storage_obj=an_storage,
+        )
+        try:
+            st, _, raw = _invoke_server_handler(
+                inproc_srv,
+                "GET",
+                "/api/public-cameras?live_apis=0&feed_category=live_on&country=Portugal&limit=30",
+            )
+            self.assertEqual(st, 200)
+            srv_payload = json.loads(raw)
+            self.assertGreaterEqual(srv_payload["total"], 24)
+            self.assertTrue(all(c["country"] == "Portugal" for c in srv_payload["cameras"]))
+            self.assertIn("countries", srv_payload)
+            self.assertGreaterEqual(len(srv_payload["countries"]), 7)
+        finally:
+            inproc_srv.close()
+
+        import importlib.util
+
+        api_path = CAM_DASHBOARD_DIR / "api" / "index.py"
+        spec = importlib.util.spec_from_file_location("camguard_vercel_api_index_global_test", api_path)
+        assert spec is not None and spec.loader is not None
+        cloud_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cloud_mod)
+        cloud_st, _, cloud_raw = _invoke_vercel_handler(
+            cloud_mod.handler,
+            "GET",
+            "/api/public-cameras?live_apis=0&feed_category=live_on&country=Japan&limit=10",
+        )
+        self.assertEqual(cloud_st, 200)
+        cloud_payload = json.loads(cloud_raw)
+        self.assertGreaterEqual(cloud_payload["total"], 1)
+        self.assertTrue(all(c["country"] == "Japan" for c in cloud_payload["cameras"]))
+        self.assertIn("countries", cloud_payload)
+        self.assertGreaterEqual(len(cloud_payload["countries"]), 7)
+
+        # 7. Verify UI wiring for #public-country-filter and .public-country-pill
+        html_text = (CAM_DASHBOARD_DIR / "static" / "index.html").read_text(encoding="utf-8")
+        css_text = (CAM_DASHBOARD_DIR / "static" / "styles.css").read_text(encoding="utf-8")
+        js_text = (CAM_DASHBOARD_DIR / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('id="public-country-filter"', html_text)
+        self.assertIn('qs("public-country-filter")', js_text)
+        self.assertIn(".public-country-select", css_text)
+        self.assertIn(".public-country-pill", css_text)
 
 
 if __name__ == "__main__":

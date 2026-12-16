@@ -1488,8 +1488,39 @@ select:focus-visible {
 }
 
 .public-search-wrap {
-  flex: 1 1 280px;
+  flex: 1 1 250px;
   max-width: none;
+}
+
+.public-country-select {
+  height: 33px;
+  min-width: 155px;
+  max-width: 220px;
+  padding: 0 28px 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-input);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+  outline: none;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.public-country-select:hover {
+  border-color: var(--border-strong);
+}
+
+.public-country-select:focus-visible {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.public-country-select option {
+  background-color: #0b111b;
+  color: #e2e8f0;
 }
 
 /* Public Catalog Refresh Progress Banner */
@@ -2003,6 +2034,21 @@ select:focus-visible {
   padding: 8px 11px;
   border-top: 1px solid var(--border-subtle);
   background: rgba(17, 24, 36, 0.7);
+}
+
+.public-card-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.public-country-pill {
+  background: rgba(14, 165, 233, 0.12);
+  border-color: rgba(56, 189, 248, 0.32);
+  color: #bae6fd;
+  font-weight: 600;
 }
 
 .modal-header {

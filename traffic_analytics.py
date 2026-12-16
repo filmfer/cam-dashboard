@@ -22,7 +22,7 @@ import shutil
 import subprocess
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -212,6 +212,162 @@ def refine_vehicle_class(
     return canonical if canonical in ALL_CLASSES_SET else ""
 
 
+def _bus_dominates_truck(
+    score_bus: float,
+    score_truck: float,
+    confidence: float = 0.28,
+) -> bool:
+    """Return True only when bus confidence is strong AND clearly dominates truck."""
+    bus_min = max(0.50, float(confidence) + 0.18)
+    return float(score_bus) >= bus_min and float(score_bus) >= float(score_truck) * 1.45
+
+
+def resolve_coco_vehicle_class(
+    scores: Any,
+    confidence: float = 0.28,
+) -> tuple[str, float]:
+    """Disambiguate the 5 canonical COCO classes (`person`, `car`, `motorbike`, `bus`, `truck`).
+
+    Inspects all 5 probabilities on the same anchor box to prevent overhead box trucks
+    and semi-trailers (where YOLOv8n often outputs e.g. `bus=0.42, truck=0.39`) from
+    being misclassified as `bus`, and prevents large SUVs/vans from being mislabeled as
+    heavy vehicles when `car` is strong.
+
+    `scores` may be:
+      - a mapping keyed by canonical class name (`"person"`, `"car"`, `"motorbike"`,
+        `"bus"`, `"truck"`) or COCO index (`0`, `2`, `3`, `5`, `7`), or
+      - a 1-D sequence / array indexed by COCO class ID.
+
+    Returns `(canonical_class, effective_confidence)` or `("", 0.0)`.
+    """
+    conf = max(0.0, float(confidence))
+    s_person = 0.0
+    s_car = 0.0
+    s_moto = 0.0
+    s_bus = 0.0
+    s_truck = 0.0
+
+    if isinstance(scores, dict):
+        def _pick(name: str, cid: int) -> float:
+            if name in scores:
+                raw = scores[name]
+            elif cid in scores:
+                raw = scores[cid]
+            elif str(cid) in scores:
+                raw = scores[str(cid)]
+            else:
+                return 0.0
+            try:
+                val = float(raw)
+                return val if math.isfinite(val) and val > 0.0 else 0.0
+            except (TypeError, ValueError):
+                return 0.0
+
+        s_person = _pick("person", 0)
+        s_car = _pick("car", 2)
+        s_moto = _pick("motorbike", 3)
+        s_bus = _pick("bus", 5)
+        s_truck = _pick("truck", 7)
+    elif scores is not None:
+        try:
+            n = len(scores)
+        except TypeError:
+            n = 0
+        if n > 0:
+            def _idx_val(cid: int) -> float:
+                if cid >= n:
+                    return 0.0
+                try:
+                    val = float(scores[cid])
+                    return val if math.isfinite(val) and val > 0.0 else 0.0
+                except (TypeError, ValueError):
+                    return 0.0
+
+            s_person = _idx_val(0)
+            s_car = _idx_val(2)
+            s_moto = _idx_val(3)
+            s_bus = _idx_val(5)
+            s_truck = _idx_val(7)
+
+    if max(s_person, s_car, s_moto, s_bus, s_truck) < conf:
+        return "", 0.0
+
+    max_veh4 = max(s_car, s_bus, s_truck)
+
+    # 1. Person or motorbike is the clear winner (>= confidence and higher than car/bus/truck)
+    if s_person >= conf and s_person >= s_moto and s_person > max_veh4:
+        return "person", s_person
+    if s_moto >= conf and s_moto > s_person and s_moto > max_veh4:
+        return "motorbike", s_moto
+
+    # 2. Car clearly leads over both bus and truck
+    if s_car >= conf and s_car > s_bus and s_car > s_truck:
+        return "car", s_car
+
+    # 3. Heavy-vehicle (bus vs truck) disambiguation on the same anchor box
+    if _bus_dominates_truck(s_bus, s_truck, conf):
+        return "bus", s_bus
+
+    if s_truck >= conf or s_bus >= conf:
+        # Prefer car for large SUVs/vans when car score is strong and truck score is weak
+        if s_car >= conf and s_car >= s_truck * 0.90 and s_truck < 0.42:
+            return "car", s_car
+        return "truck", max(s_truck, s_bus * 0.90)
+
+    if s_car >= conf:
+        return "car", s_car
+    return "", 0.0
+
+
+def resolve_track_consensus_class(
+    class_votes: dict[str, float] | None,
+    fallback_class: str = "car",
+) -> str:
+    """Resolve a track's consensus class from confidence-weighted multi-frame votes.
+
+    Heavy-vehicle sanity check: `bus` only wins if `votes["bus"] > votes["truck"] * 1.35`
+    and `votes["bus"] >= 0.55`; otherwise heavy-vehicle votes consolidate to `"truck"`,
+    unless `"car"`, `"person"`, or `"motorbike"` leads overall.
+    """
+    if not class_votes:
+        return fallback_class
+
+    v_person = max(0.0, float(class_votes.get("person", 0.0)))
+    v_moto = max(0.0, float(class_votes.get("motorbike", 0.0)))
+    v_car = max(0.0, float(class_votes.get("car", 0.0)))
+    v_bus = max(0.0, float(class_votes.get("bus", 0.0)))
+    v_truck = max(0.0, float(class_votes.get("truck", 0.0)))
+
+    bus_qualified = v_bus > (v_truck * 1.35) and v_bus >= 0.55
+
+    eff_votes: dict[str, float] = {}
+    if v_person > 0.0:
+        eff_votes["person"] = v_person
+    if v_moto > 0.0:
+        eff_votes["motorbike"] = v_moto
+    if v_car > 0.0:
+        eff_votes["car"] = v_car
+
+    if bus_qualified:
+        eff_votes["bus"] = v_bus
+        if v_truck > 0.0:
+            eff_votes["truck"] = v_truck
+    elif v_truck > 0.0 or v_bus > 0.0:
+        eff_votes["truck"] = v_truck + v_bus
+
+    if not eff_votes:
+        return fallback_class
+
+    best_cls = fallback_class
+    best_score = -1.0
+    for cls_name in ("person", "motorbike", "car", "truck", "bus"):
+        score = eff_votes.get(cls_name, -1.0)
+        if score > best_score:
+            best_score = score
+            best_cls = cls_name
+    return best_cls
+
+
 def summarize_in_frame(active_tracks: list[dict[str, Any]] | None) -> dict[str, Any]:
     """Build a live in-frame count summary (stopped + moving detections)."""
     by_type: dict[str, int] = {cls_name: 0 for cls_name in ALL_CLASSES}
@@ -334,6 +490,7 @@ class _Track:
     missed: int = 0
     crossed: bool = False
     crossed_direction: str | None = None
+    class_votes: dict[str, float] = field(default_factory=dict)
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -528,6 +685,11 @@ class LineCrossingTracker:
             d_cls, d_conf, d_bbox, d_cx, d_cy = parsed_dets[d_idx]
             curr_side = _side_sign(_signed_cross(d_cx, d_cy, lx1, ly1, lx2, ly2))
 
+            # Accumulate confidence-weighted multi-frame class votes before deciding crossing class
+            vote_weight = max(0.05, d_conf)
+            tr.class_votes[d_cls] = tr.class_votes.get(d_cls, 0.0) + vote_weight
+            consensus_cls = resolve_track_consensus_class(tr.class_votes, tr.obj_class)
+
             if (
                 not tr.crossed
                 and tr.last_side != 0
@@ -553,7 +715,7 @@ class LineCrossingTracker:
                     {
                         "track_id": tr.track_id,
                         "direction": direction,
-                        "obj_class": d_cls,
+                        "obj_class": consensus_cls,
                         "confidence": round(d_conf, 3),
                         "bbox": [round(v, 4) for v in d_bbox],
                     }
@@ -570,7 +732,7 @@ class LineCrossingTracker:
                 tr.vx = tr.vx * 0.4 + inst_vx * 0.6
                 tr.vy = tr.vy * 0.4 + inst_vy * 0.6
 
-            tr.obj_class = d_cls
+            tr.obj_class = consensus_cls
             tr.confidence = d_conf
             tr.bbox = d_bbox
             tr.cx = d_cx
@@ -598,9 +760,11 @@ class LineCrossingTracker:
             tid = self._next_id
             self._next_id += 1
             side = _side_sign(_signed_cross(d_cx, d_cy, lx1, ly1, lx2, ly2))
+            initial_votes: dict[str, float] = {d_cls: max(0.05, d_conf)}
+            initial_cls = resolve_track_consensus_class(initial_votes, d_cls)
             self._tracks[tid] = _Track(
                 track_id=tid,
-                obj_class=d_cls,
+                obj_class=initial_cls,
                 confidence=d_conf,
                 bbox=d_bbox,
                 cx=d_cx,
@@ -612,6 +776,7 @@ class LineCrossingTracker:
                 age=1,
                 missed=0,
                 crossed=False,
+                class_votes=initial_votes,
             )
 
         return events, self.get_active_tracks()
@@ -730,29 +895,41 @@ def _load_class_names_for_model(model_path: Path) -> dict[int, str]:
 def _nms_detections(
     dets: list[dict[str, Any]],
     iou_threshold: float = 0.45,
-    cross_vehicle_iou: float = 0.72,
+    cross_vehicle_iou: float = 0.65,
+    confidence: float = 0.28,
 ) -> list[dict[str, Any]]:
-    """Class-aware greedy NMS with high-IoU cross-vehicle duplicate suppression."""
+    """Class-aware greedy NMS with high-IoU cross-vehicle & bus-vs-truck disambiguation."""
     if len(dets) <= 1:
-        return dets
+        return [dict(d) for d in dets]
     ordered = sorted(dets, key=lambda d: float(d.get("confidence", 0.0)), reverse=True)
     kept: list[dict[str, Any]] = []
     for cand in ordered:
         cbox = tuple(cand["bbox"])
         c_cls = str(cand.get("obj_class") or "")
+        c_conf = float(cand.get("confidence", 0.0))
         c_is_veh = c_cls in VEHICLE_CLASSES_SET
         suppressed = False
-        for prev in kept:
+        for j, prev in enumerate(kept):
             p_cls = str(prev.get("obj_class") or "")
+            p_conf = float(prev.get("confidence", 0.0))
             iou = _bbox_iou(cbox, tuple(prev["bbox"]))
             if p_cls == c_cls and iou > iou_threshold:
                 suppressed = True
                 break
             if c_is_veh and p_cls in VEHICLE_CLASSES_SET and iou > cross_vehicle_iou:
+                if p_cls == "bus" and c_cls == "truck":
+                    if not _bus_dominates_truck(p_conf, c_conf, confidence):
+                        updated = dict(prev)
+                        updated["obj_class"] = "truck"
+                        updated["confidence"] = max(c_conf, p_conf * 0.90)
+                        kept[j] = updated
+                elif p_cls == "truck" and c_cls == "bus":
+                    if _bus_dominates_truck(c_conf, p_conf, confidence):
+                        kept[j] = dict(cand)
                 suppressed = True
                 break
         if not suppressed:
-            kept.append(cand)
+            kept.append(dict(cand))
     return kept
 
 
@@ -885,26 +1062,47 @@ class YoloOnnxDetector:
         coords_normalized = bool(all_boxes.size > 0 and float(_np.max(all_boxes)) <= 1.5)
 
         scores_mat = preds[:, 4:]
-        class_ids = _np.argmax(scores_mat, axis=1)
-        confs = scores_mat[_np.arange(scores_mat.shape[0]), class_ids]
+        num_classes = int(scores_mat.shape[1])
+        conf_thresh = float(confidence)
 
-        keep_mask = confs >= float(confidence)
+        # Build canonical-class -> model-column-index lookup (standard COCO or custom classes)
+        canon_cols: dict[str, list[int]] = {cls_name: [] for cls_name in ALL_CLASSES}
+        for cid, raw_label in self.class_names.items():
+            if 0 <= int(cid) < num_classes:
+                canon = refine_vehicle_class(raw_label)
+                if canon in canon_cols:
+                    canon_cols[canon].append(int(cid))
+
+        target_cols = sorted({cid for cols in canon_cols.values() for cid in cols})
+        if not target_cols:
+            return []
+
+        target_scores = scores_mat[:, target_cols]
+        row_max = _np.max(target_scores, axis=1)
+        keep_mask = row_max >= conf_thresh
         if not _np.any(keep_mask):
             return []
 
-        boxes = all_boxes[keep_mask]
-        class_ids = class_ids[keep_mask]
-        confs = confs[keep_mask]
+        kept_indices = _np.flatnonzero(keep_mask)
+        boxes = all_boxes[kept_indices]
+        kept_scores = scores_mat[kept_indices]
 
         dets: list[dict[str, Any]] = []
-        for idx in range(len(confs)):
-            cid = int(class_ids[idx])
-            raw_label = self.class_names.get(cid, "")
-            if not raw_label:
-                continue
-            canon_label = refine_vehicle_class(raw_label)
+        for idx in range(len(kept_indices)):
+            row = kept_scores[idx]
+            class_probs: dict[str, float] = {}
+            for canon, cols in canon_cols.items():
+                if not cols:
+                    class_probs[canon] = 0.0
+                elif len(cols) == 1:
+                    class_probs[canon] = float(row[cols[0]])
+                else:
+                    class_probs[canon] = max(float(row[c]) for c in cols)
+
+            canon_label, eff_conf = resolve_coco_vehicle_class(class_probs, conf_thresh)
             if not canon_label:
                 continue
+
             cx, cy, bw, bh = boxes[idx]
             cx_f, cy_f, bw_f, bh_f = float(cx), float(cy), float(bw), float(bh)
             if coords_normalized:
@@ -920,12 +1118,17 @@ class YoloOnnxDetector:
             dets.append(
                 {
                     "obj_class": canon_label,
-                    "confidence": float(confs[idx]),
+                    "confidence": float(eff_conf),
                     "bbox": [x1, y1, x2, y2],
                 }
             )
 
-        return _nms_detections(dets, iou_threshold=0.45, cross_vehicle_iou=0.72)
+        return _nms_detections(
+            dets,
+            iou_threshold=0.45,
+            cross_vehicle_iou=0.65,
+            confidence=conf_thresh,
+        )
 
 
 class UltralyticsYoloDetector:
@@ -962,14 +1165,24 @@ class UltralyticsYoloDetector:
                 canon_label = refine_vehicle_class(str(raw_label))
                 if not canon_label:
                     continue
+                resolved_cls, eff_conf = resolve_coco_vehicle_class(
+                    {canon_label: float(conf)}, float(confidence)
+                )
+                if not resolved_cls:
+                    continue
                 dets.append(
                     {
-                        "obj_class": canon_label,
-                        "confidence": float(conf),
+                        "obj_class": resolved_cls,
+                        "confidence": float(eff_conf),
                         "bbox": [_clamp01(c) for c in coords[:4]],
                     }
                 )
-        return _nms_detections(dets, iou_threshold=0.45, cross_vehicle_iou=0.72)
+        return _nms_detections(
+            dets,
+            iou_threshold=0.45,
+            cross_vehicle_iou=0.65,
+            confidence=float(confidence),
+        )
 
 
 def decode_jpeg_to_gray_grid(
@@ -1049,10 +1262,8 @@ def _classify_motion_blob(
     # Small slim two-wheeler proportions -> motorbike
     if norm_area < 0.012:
         return "motorbike"
-    # Very large elongated vehicle -> bus or truck
-    if norm_area >= 0.085:
-        return "bus" if aspect >= 1.85 else "truck"
-    if norm_area >= 0.052 and aspect >= 1.55:
+    # Large or elongated heavy vehicle -> default to truck (cannot distinguish bus from truck by silhouette alone)
+    if norm_area >= 0.085 or (norm_area >= 0.052 and aspect >= 1.55):
         return "truck"
     return "car"
 

@@ -121,6 +121,24 @@ def _compute_cloud_feed_counts(cameras: list[dict[str, Any]]) -> dict[str, int]:
     return counts
 
 
+def _compute_cloud_country_facets(cameras: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    counts: dict[str, int] = {}
+    display: dict[str, str] = {}
+    for cam in cameras:
+        if not isinstance(cam, dict):
+            continue
+        raw = str(cam.get("country") or "").strip()
+        if not raw:
+            continue
+        key = raw.lower()
+        counts[key] = counts.get(key, 0) + 1
+        display.setdefault(key, raw)
+    return [
+        {"name": display[k], "count": cnt}
+        for k, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], display[kv[0]].lower()))
+    ]
+
+
 def _call_cloud_public_search(
     query: str = "",
     region: str = "",
@@ -130,12 +148,16 @@ def _call_cloud_public_search(
     feed_category: str = "",
     include_disabled: bool = False,
     extra_cameras: list[dict[str, Any]] | None = None,
+    country: str = "",
 ) -> dict[str, Any]:
     """Call public_cameras.search_public_cameras across both upgraded and legacy signatures."""
     search_fn = public_cameras.search_public_cameras
     norm_cat = str(feed_category or "").strip().lower()
     if norm_cat not in _VALID_FEED_CATEGORIES:
         norm_cat = ""
+    norm_country = str(country or "").strip()
+    if norm_country.lower() in ("all", "all countries"):
+        norm_country = ""
     eff_include_disabled = bool(include_disabled or norm_cat == "offline_disabled")
 
     params: set[str] = set()
@@ -163,11 +185,15 @@ def _call_cloud_public_search(
         kwargs["include_disabled"] = eff_include_disabled
     if _supports("extra_cameras") and extra_cameras is not None:
         kwargs["extra_cameras"] = extra_cameras
+    if _supports("country"):
+        kwargs["country"] = norm_country
 
     payload = dict(search_fn(**kwargs))
+    cams = payload.get("cameras") if isinstance(payload.get("cameras"), list) else []
     if "feed_category_counts" not in payload:
-        cams = payload.get("cameras") if isinstance(payload.get("cameras"), list) else []
         payload["feed_category_counts"] = _compute_cloud_feed_counts(cams)
+    if "countries" not in payload:
+        payload["countries"] = _compute_cloud_country_facets(cams)
     return payload
 
 FEATURED_CLOUD_CAMERA_IDS: tuple[str, ...] = (
@@ -1026,6 +1052,7 @@ class handler(BaseHTTPRequestHandler):
                 {
                     "cameras": featured,
                     "regions": public_cameras.list_regions(),
+                    "countries": _compute_cloud_country_facets(featured),
                     "total": len(featured),
                     "live_video_count": len(featured),
                     "feed_category_counts": _compute_cloud_feed_counts(featured),
@@ -1040,6 +1067,9 @@ class handler(BaseHTTPRequestHandler):
         region = (query.get("region") or [""])[0].strip()
         if region.lower() == "all":
             region = ""
+        country = (query.get("country") or [""])[0].strip()
+        if country.lower() in ("all", "all countries"):
+            country = ""
         live_only_raw = (query.get("live_only") or [""])[0].strip().lower()
         live_only = live_only_raw in ("1", "true", "yes", "on") or region.lower() == "live video"
         live_apis_raw = (query.get("live_apis") or ["1"])[0].strip().lower()
@@ -1065,6 +1095,7 @@ class handler(BaseHTTPRequestHandler):
                 feed_category=feed_category,
                 include_disabled=include_disabled,
                 extra_cameras=extra_cameras,
+                country=country,
             )
         except Exception as exc:
             self._send_error_json(
