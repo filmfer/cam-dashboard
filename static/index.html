@@ -101,6 +101,16 @@
           </span>
           <span>Public Cams</span>
         </button>
+        <button type="button" class="btn btn-secondary" id="btn-topbar-export-csv" title="Download all saved count reports &amp; crossing data across all cameras (CSV)">
+          <span class="btn-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M10 3.5v9"/>
+              <path d="M6.5 9.5L10 13l3.5-3.5"/>
+              <path d="M4 15.5h12"/>
+            </svg>
+          </span>
+          <span>Export Counts CSV</span>
+        </button>
         <button type="button" class="btn btn-primary" id="btn-add-camera">
           <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
             <path d="M10 4.5v11M4.5 10h11"/>
@@ -816,9 +826,14 @@
             <div class="analytics-controls">
               <div class="analytics-controls-row">
                 <button type="button" class="btn btn-live btn-sm" id="btn-analytics-toggle">Start Counting</button>
+                <button type="button" class="btn btn-save-data btn-sm" id="btn-analytics-save-data" title="Save current rolling counts, location &amp; GPS as a snapshot report">Save Count Data</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-analytics-flip" title="Swap IN and OUT directions across the line">Flip IN / OUT</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-analytics-reset" title="Clear all rolling counts for this camera">Reset Counts</button>
-                <button type="button" class="btn btn-ghost btn-sm" id="btn-analytics-export" title="Download crossing events and rolling summary as CSV">Export CSV</button>
+              </div>
+
+              <div class="analytics-controls-row analytics-controls-row--export">
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-analytics-export" title="Download this camera's location, GPS, saved snapshots, and crossing events as CSV">Export This Camera (CSV)</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-analytics-export-all" title="Download all saved count reports &amp; crossing data across all cameras as CSV">Export All Cameras (CSV)</button>
               </div>
 
               <div class="analytics-controls-row analytics-controls-row--filters">
@@ -837,6 +852,31 @@
                 </label>
               </div>
             </div>
+
+            <!-- Camera Location & GPS Metadata Editor -->
+            <section class="analytics-location-card" aria-label="Camera location and GPS coordinates">
+              <div class="analytics-location-head">
+                <span class="analytics-location-title">Camera Location &amp; GPS</span>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-analytics-use-gps" title="Fill latitude and longitude from your device GPS">Use My GPS</button>
+              </div>
+              <div class="analytics-location-row">
+                <label class="analytics-loc-field analytics-loc-field--wide" for="analytics-location-input">
+                  <span>Location</span>
+                  <input type="text" id="analytics-location-input" class="analytics-loc-input" placeholder="e.g. Lisbon, Portugal" maxlength="160" autocomplete="off">
+                </label>
+                <label class="analytics-loc-field analytics-loc-field--coord" for="analytics-lat-input">
+                  <span>Latitude</span>
+                  <input type="number" id="analytics-lat-input" class="analytics-loc-input mono" placeholder="38.7223" min="-90" max="90" step="any" autocomplete="off">
+                </label>
+                <label class="analytics-loc-field analytics-loc-field--coord" for="analytics-lon-input">
+                  <span>Longitude</span>
+                  <input type="number" id="analytics-lon-input" class="analytics-loc-input mono" placeholder="-9.1393" min="-180" max="180" step="any" autocomplete="off">
+                </label>
+                <div class="analytics-loc-actions">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-analytics-save-location">Save Location</button>
+                </div>
+              </div>
+            </section>
           </div>
 
           <!-- Right Dashboard Column: In Frame Now + KPI Pulse + 4-Window Matrix + 5-Type Breakdown + Recent Log -->
@@ -952,6 +992,16 @@
               </div>
               <div class="analytics-recent-empty" id="analytics-recent-empty">No crossings recorded yet. Click Start Counting to begin.</div>
               <ul class="analytics-recent-list" id="analytics-recent-list" hidden></ul>
+            </section>
+
+            <!-- Saved Count Snapshots -->
+            <section class="analytics-card analytics-saved-card" aria-label="Saved count snapshots">
+              <div class="analytics-card-head">
+                <h3>Saved Count Snapshots</h3>
+                <span class="analytics-saved-count mono" id="analytics-saved-count">0</span>
+              </div>
+              <div class="analytics-saved-empty" id="analytics-saved-empty">No saved snapshots yet. Click Save Count Data to store current rolling totals with GPS metadata.</div>
+              <ul class="analytics-saved-list" id="analytics-saved-list" hidden></ul>
             </section>
           </div>
         </div>

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import re
 import secrets
@@ -205,6 +206,36 @@ def infer_feed_category(
 def utc_now_iso() -> str:
     """Return current UTC timestamp in ISO-8601 format."""
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_coordinate(
+    value: Any,
+    *,
+    field: str = "coordinate",
+    min_val: float = -180.0,
+    max_val: float = 180.0,
+) -> float | None:
+    """Validate and parse a GPS coordinate into float or None (to clear)."""
+    if value is None:
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{field} must be a valid number between {min_val:g} and {max_val:g}.")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field} must be a valid number between {min_val:g} and {max_val:g}.") from exc
+    if not math.isfinite(num) or num < min_val or num > max_val:
+        raise ValueError(f"{field} must be between {min_val:g} and {max_val:g}.")
+    return float(num)
+
+
+def _safe_coord(value: Any, *, min_val: float, max_val: float) -> float | None:
+    try:
+        return parse_coordinate(value, min_val=min_val, max_val=max_val)
+    except ValueError:
+        return None
 
 
 def strip_url_credentials(url: str) -> tuple[str, str, str]:
@@ -560,6 +591,9 @@ def sanitize_camera(record: dict[str, Any], runtime: dict[str, Any] | None = Non
         "vendor": str(record.get("vendor", "Unknown") or "Unknown"),
         "model": str(record.get("model", "") or ""),
         "name": str(record.get("name", "") or record.get("ip", "") or "Camera"),
+        "location": str(record.get("location") or "").strip(),
+        "latitude": _safe_coord(record.get("latitude"), min_val=-90.0, max_val=90.0),
+        "longitude": _safe_coord(record.get("longitude"), min_val=-180.0, max_val=180.0),
         "open_ports": list(record.get("open_ports") or []),
         "protocols": list(record.get("protocols") or []),
         "rtsp_urls": rtsp_urls,
@@ -631,6 +665,9 @@ class CameraStorage:
                             rec.setdefault("requires_permission", False)
                             rec.setdefault("permission_granted", False)
                             rec.setdefault("is_public", False)
+                            rec["location"] = str(rec.get("location") or "").strip()
+                            rec["latitude"] = _safe_coord(rec.get("latitude"), min_val=-90.0, max_val=90.0)
+                            rec["longitude"] = _safe_coord(rec.get("longitude"), min_val=-180.0, max_val=180.0)
                             self._normalize_record_urls(rec)
                             rec["stream_type"] = detect_stream_type(
                                 stream_url=rec.get("stream_url") or "",
@@ -647,6 +684,9 @@ class CameraStorage:
                             rec.setdefault("requires_permission", False)
                             rec.setdefault("permission_granted", False)
                             rec.setdefault("is_public", False)
+                            rec["location"] = str(rec.get("location") or "").strip()
+                            rec["latitude"] = _safe_coord(rec.get("latitude"), min_val=-90.0, max_val=90.0)
+                            rec["longitude"] = _safe_coord(rec.get("longitude"), min_val=-180.0, max_val=180.0)
                             self._normalize_record_urls(rec)
                             rec["stream_type"] = detect_stream_type(
                                 stream_url=rec.get("stream_url") or "",
@@ -854,6 +894,15 @@ class CameraStorage:
                         existing["model"] = model
                     if not existing.get("custom_name") and name:
                         existing["name"] = name
+                    existing["location"] = str(existing.get("location") or item.get("location") or "").strip()
+                    if existing.get("latitude") is None:
+                        existing["latitude"] = _safe_coord(item.get("latitude"), min_val=-90.0, max_val=90.0)
+                    else:
+                        existing["latitude"] = _safe_coord(existing.get("latitude"), min_val=-90.0, max_val=90.0)
+                    if existing.get("longitude") is None:
+                        existing["longitude"] = _safe_coord(item.get("longitude"), min_val=-180.0, max_val=180.0)
+                    else:
+                        existing["longitude"] = _safe_coord(existing.get("longitude"), min_val=-180.0, max_val=180.0)
                     existing["open_ports"] = open_ports
                     existing["protocols"] = protocols
                     existing["rtsp_urls"] = rtsp_urls
@@ -904,6 +953,9 @@ class CameraStorage:
                         "model": model,
                         "name": name,
                         "custom_name": False,
+                        "location": str(item.get("location") or "").strip(),
+                        "latitude": _safe_coord(item.get("latitude"), min_val=-90.0, max_val=90.0),
+                        "longitude": _safe_coord(item.get("longitude"), min_val=-180.0, max_val=180.0),
                         "open_ports": open_ports,
                         "protocols": protocols,
                         "rtsp_urls": rtsp_urls,
@@ -995,6 +1047,9 @@ class CameraStorage:
             or ("Virtual Demo" if is_demo else ("Local Device" if is_local else ("Public Cam" if is_public else "Manual")))
         ).strip()
         model = str(payload.get("model") or ("Synthetic Feed" if is_demo else "")).strip()
+        location = str(payload.get("location") or "").strip()
+        latitude = parse_coordinate(payload.get("latitude"), field="latitude", min_val=-90.0, max_val=90.0)
+        longitude = parse_coordinate(payload.get("longitude"), field="longitude", min_val=-180.0, max_val=180.0)
 
         protocols = list(payload.get("protocols") or [])
         stream_type = detect_stream_type(
@@ -1076,6 +1131,9 @@ class CameraStorage:
                 "model": model,
                 "name": name,
                 "custom_name": True,
+                "location": location,
+                "latitude": latitude,
+                "longitude": longitude,
                 "open_ports": list(payload.get("open_ports") or []),
                 "protocols": protocols,
                 "rtsp_urls": rtsp_urls,
@@ -1173,6 +1231,44 @@ class CameraStorage:
             elif extracted_p:
                 rec["password"] = extracted_p
 
+            self._save_locked()
+            return copy.deepcopy(rec)
+
+    def update_location(
+        self,
+        cam_id: str,
+        *,
+        name: Any = _UNSET,
+        location: Any = _UNSET,
+        latitude: Any = _UNSET,
+        longitude: Any = _UNSET,
+    ) -> dict[str, Any] | None:
+        """Update optional camera display name, human location string, and GPS coordinates."""
+        new_lat = (
+            parse_coordinate(latitude, field="latitude", min_val=-90.0, max_val=90.0)
+            if latitude is not _UNSET
+            else _UNSET
+        )
+        new_lon = (
+            parse_coordinate(longitude, field="longitude", min_val=-180.0, max_val=180.0)
+            if longitude is not _UNSET
+            else _UNSET
+        )
+        with self._lock:
+            rec = self._cameras.get(cam_id)
+            if rec is None:
+                return None
+            if name is not _UNSET and name is not None:
+                clean_name = str(name).strip()
+                if clean_name:
+                    rec["name"] = clean_name
+                    rec["custom_name"] = True
+            if location is not _UNSET:
+                rec["location"] = "" if location is None else str(location).strip()
+            if new_lat is not _UNSET:
+                rec["latitude"] = new_lat
+            if new_lon is not _UNSET:
+                rec["longitude"] = new_lon
             self._save_locked()
             return copy.deepcopy(rec)
 

@@ -59,8 +59,9 @@ mimetypes.add_type("text/css; charset=utf-8", ".css")
 mimetypes.add_type("image/svg+xml", ".svg")
 
 _CAM_ID_RE = re.compile(r"^/api/cameras/([^/]+)$")
-_CAM_ACTION_RE = re.compile(r"^/api/cameras/([^/]+)/(credentials|toggle|permission|stream|snapshot|analytics)$")
-_CAM_ANALYTICS_ACTION_RE = re.compile(r"^/api/cameras/([^/]+)/analytics/(start|stop|reset|line)$")
+_CAM_ACTION_RE = re.compile(r"^/api/cameras/([^/]+)/(credentials|toggle|permission|stream|snapshot|analytics|location)$")
+_CAM_ANALYTICS_ACTION_RE = re.compile(r"^/api/cameras/([^/]+)/analytics/(start|stop|reset|line|save)$")
+_ANALYTICS_REPORT_ID_RE = re.compile(r"^/api/analytics/reports/(\d+)$")
 _MODEL_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _ALLOWED_MODEL_EXTENSIONS: dict[str, str] = {
     ".onnx": "application/octet-stream",
@@ -660,6 +661,14 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, self.server.analytics_manager.get_capabilities())
             return
 
+        if path == "/api/analytics/reports":
+            self._handle_list_analytics_reports(query)
+            return
+
+        if path == "/api/analytics/export.csv":
+            self._handle_export_analytics_csv(query)
+            return
+
         if path == "/api/public-cameras":
             self._handle_public_cameras_search(query)
             return
@@ -694,6 +703,12 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
             return
 
         # Single camera lookup
+        m_rep = _ANALYTICS_REPORT_ID_RE.match(path)
+        if m_rep:
+            report_id = int(m_rep.group(1))
+            self._handle_delete_analytics_report(report_id)
+            return
+
         m_id = _CAM_ID_RE.match(path)
         if m_id:
             cam_id = unquote(m_id.group(1))
@@ -758,6 +773,9 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
             if an_action == "line":
                 self._handle_analytics_line(cam_id)
                 return
+            if an_action == "save":
+                self._handle_analytics_save(cam_id)
+                return
 
         m_act = _CAM_ACTION_RE.match(path)
         if m_act:
@@ -771,6 +789,9 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
                 return
             if action == "permission":
                 self._handle_permission(cam_id)
+                return
+            if action == "location":
+                self._handle_update_location(cam_id)
                 return
 
         self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Route not found: {path}")
@@ -787,11 +808,25 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
                 self._handle_analytics_line(cam_id)
                 return
 
+        m_act = _CAM_ACTION_RE.match(path)
+        if m_act:
+            cam_id = unquote(m_act.group(1))
+            action = m_act.group(2)
+            if action == "location":
+                self._handle_update_location(cam_id)
+                return
+
         self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Route not found: {path}")
 
     def do_DELETE(self) -> None:
         parsed = urlsplit(self.path)
         path = parsed.path
+
+        m_rep = _ANALYTICS_REPORT_ID_RE.match(path)
+        if m_rep:
+            report_id = int(m_rep.group(1))
+            self._handle_delete_analytics_report(report_id)
+            return
 
         m_id = _CAM_ID_RE.match(path)
         if m_id:
@@ -1136,6 +1171,13 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
 
         location_parts = [p for p in (city, country, region) if p]
         model_label = ", ".join(location_parts[:2]) if location_parts else region
+        explicit_location = str(body.get("location") or "").strip()
+        if explicit_location:
+            location_label = explicit_location
+        elif city and country:
+            location_label = city if city.lower() == country.lower() else f"{city}, {country}"
+        else:
+            location_label = city or country or region
 
         raw_feed_cat = str(body.get("feed_category") or "").strip().lower()
         feed_category = infer_feed_category(
@@ -1151,6 +1193,9 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
             "name": name,
             "vendor": provider,
             "model": model_label,
+            "location": location_label,
+            "latitude": body.get("latitude"),
+            "longitude": body.get("longitude"),
             "stream_url": effective_stream_url,
             "snapshot_url": snapshot_url,
             "stream_type": stream_type,
@@ -1507,6 +1552,134 @@ class CamDashboardRequestHandler(BaseHTTPRequestHandler):
             return
 
         self._send_json(HTTPStatus.OK, payload)
+
+    def _handle_update_location(self, cam_id: str) -> None:
+        if self.server.storage.get_camera(cam_id) is None:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Camera '{cam_id}' not found.")
+            return
+        try:
+            body = self._read_json_body(optional=True)
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "bad_request", str(exc))
+            return
+
+        kwargs: dict[str, Any] = {}
+        for key in ("name", "location", "latitude", "longitude"):
+            if key in body:
+                kwargs[key] = body[key]
+
+        try:
+            updated = self.server.storage.update_location(cam_id, **kwargs)
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "bad_request", str(exc))
+            return
+
+        if updated is None:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Camera '{cam_id}' not found.")
+            return
+
+        cam = self.server.camera_manager.get_sanitized_camera(cam_id)
+        assert cam is not None
+        self._send_json(HTTPStatus.OK, {**cam, "camera": cam})
+
+    def _handle_analytics_save(self, cam_id: str) -> None:
+        cam = self.server.camera_manager.get_sanitized_camera(cam_id)
+        if cam is None:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Camera '{cam_id}' not found.")
+            return
+        try:
+            body = self._read_json_body(optional=True)
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "bad_request", str(exc))
+            return
+
+        live_state: dict[str, Any] = {}
+        need_live = ("engine" not in body or not body.get("engine")) or ("in_frame" not in body)
+        if need_live:
+            try:
+                live_state = self.server.analytics_manager.get_camera_analytics(cam_id) or {}
+            except Exception:
+                live_state = {}
+
+        camera_name = str(body.get("camera_name") or "").strip() or str(cam.get("name") or cam_id)
+        location = (
+            str(body.get("location") or "").strip()
+            if "location" in body and body.get("location") is not None
+            else str(cam.get("location") or "").strip()
+        )
+        latitude = body["latitude"] if "latitude" in body else cam.get("latitude")
+        longitude = body["longitude"] if "longitude" in body else cam.get("longitude")
+        engine = str(body.get("engine") or "").strip() or str(live_state.get("engine") or "")
+        windows = body.get("windows") if isinstance(body.get("windows"), dict) else None
+        in_frame = (
+            body.get("in_frame")
+            if isinstance(body.get("in_frame"), dict)
+            else (live_state.get("in_frame") if isinstance(live_state.get("in_frame"), dict) else None)
+        )
+        note = str(body.get("note") or "").strip()
+
+        try:
+            report = self.server.analytics_storage.save_report(
+                camera_id=cam_id,
+                camera_name=camera_name,
+                location=location,
+                latitude=latitude,
+                longitude=longitude,
+                engine=engine,
+                windows=windows,
+                in_frame=in_frame,
+                note=note,
+            )
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "bad_request", str(exc))
+            return
+
+        self._send_json(HTTPStatus.CREATED, {"report": report})
+
+    def _handle_list_analytics_reports(self, query: dict[str, list[str]]) -> None:
+        camera_id = (query.get("camera_id") or [""])[0].strip() or None
+        limit_raw = (query.get("limit") or ["500"])[0]
+        try:
+            limit = max(1, min(5000, int(limit_raw)))
+        except (TypeError, ValueError):
+            limit = 500
+        reports = self.server.analytics_storage.list_reports(camera_id=camera_id, limit=limit)
+        self._send_json(HTTPStatus.OK, {"reports": reports, "count": len(reports)})
+
+    def _handle_delete_analytics_report(self, report_id: int) -> None:
+        deleted = self.server.analytics_storage.delete_report(report_id)
+        if not deleted:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Report '{report_id}' not found.")
+            return
+        self._send_json(HTTPStatus.OK, {"deleted": True, "id": report_id})
+
+    def _handle_export_analytics_csv(self, query: dict[str, list[str]]) -> None:
+        camera_id = (query.get("camera_id") or [""])[0].strip() or None
+        include_events_raw = (query.get("include_events") or ["1"])[0].strip().lower()
+        include_events = include_events_raw not in ("0", "false", "no", "off")
+        camera_lookup = {
+            cam["id"]: cam
+            for cam in self.server.camera_manager.list_sanitized_cameras()
+            if isinstance(cam, dict) and cam.get("id")
+        }
+        csv_text = self.server.analytics_storage.build_export_csv(
+            camera_lookup,
+            camera_id=camera_id,
+            include_events=include_events,
+        )
+        body = csv_text.encode("utf-8")
+        self.send_response(HTTPStatus.OK)
+        self._send_security_headers()
+        self.send_header("Content-Type", "text/csv; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Disposition", 'attachment; filename="camguard_counts_all.csv"')
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
 
 
 def create_server(

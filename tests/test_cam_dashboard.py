@@ -133,6 +133,9 @@ EXPECTED_SCANNER_KEYS = {
 }
 
 EXPECTED_API_CAMERA_KEYS = EXPECTED_SCANNER_KEYS | {
+    "location",
+    "latitude",
+    "longitude",
     "permission_granted",
     "is_public",
     "enabled",
@@ -4651,6 +4654,351 @@ class TestHybridTrafficAndPeopleCounter(unittest.TestCase):
         self.assertIn("window.CamGuardApp", app_js)
         start_sh = (CAM_DASHBOARD_DIR / "start.sh").read_text(encoding="utf-8")
         self.assertIn(".venv/bin/python3", start_sh)
+
+    def test_saved_count_reports_and_csv_export_formula_safety(self) -> None:
+        import csv
+        import io
+
+        store = analytics_storage.AnalyticsStorage(db_file=self.db_file)
+        try:
+            now_ts = 1765800000.0
+            store.record_crossing("cam-lisbon", "in", "car", confidence=0.92, track_id=1, ts=now_ts - 20.0)
+            store.record_crossing("cam-lisbon", "in", "bus", confidence=0.88, track_id=2, ts=now_ts - 400.0)
+            store.record_crossing("cam-lisbon", "out", "person", confidence=0.85, track_id=3, ts=now_ts - 1200.0)
+
+            rep1 = store.save_report(
+                camera_id="cam-lisbon",
+                camera_name="=SUM(1,2) Lisbon A5",
+                location="+Lisbon, Portugal",
+                latitude=38.7223,
+                longitude=-9.1393,
+                engine="yolo-onnx",
+                in_frame={"total": 2, "vehicles": 2, "people": 0},
+                note="@check-rush-hour",
+                saved_at=now_ts,
+            )
+            self.assertGreater(rep1["id"], 0)
+            self.assertEqual(rep1["latitude"], 38.7223)
+            self.assertEqual(rep1["longitude"], -9.1393)
+            self.assertEqual(rep1["windows"]["1m"]["in"], 1)
+            self.assertEqual(rep1["windows"]["15m"]["in"], 2)
+            self.assertEqual(rep1["windows"]["30m"]["out"], 1)
+            self.assertEqual(rep1["windows"]["1h"]["total"], 3)
+
+            custom_win = {
+                label: analytics_storage.empty_window_bucket()
+                for label, _ in analytics_storage.ROLLING_WINDOWS
+            }
+            custom_win["1h"]["in"] = 5
+            custom_win["1h"]["total"] = 5
+            custom_win["1h"]["vehicles"]["in"] = 5
+            custom_win["1h"]["vehicles"]["total"] = 5
+            custom_win["1h"]["by_type"]["truck"]["in"] = 5
+            custom_win["1h"]["by_type"]["truck"]["total"] = 5
+
+            rep2 = store.save_report(
+                camera_id="cam-london",
+                camera_name="-London Piccadilly",
+                location="",
+                latitude=51.5101,
+                longitude=-0.1342,
+                engine="browser-wasm",
+                windows=custom_win,
+                note="+note-shift",
+                saved_at=now_ts + 5.0,
+            )
+
+            all_reports = store.list_reports()
+            self.assertEqual(len(all_reports), 2)
+            self.assertEqual(all_reports[0]["id"], rep2["id"])
+            lisbon_only = store.list_reports(camera_id="cam-lisbon")
+            self.assertEqual([r["id"] for r in lisbon_only], [rep1["id"]])
+
+            cam_lookup = {
+                "cam-lisbon": {
+                    "id": "cam-lisbon",
+                    "name": "=SUM(1,2) Lisbon A5",
+                    "location": "+Lisbon, Portugal",
+                    "latitude": 38.7223,
+                    "longitude": -9.1393,
+                },
+                "cam-london": {
+                    "id": "cam-london",
+                    "name": "-London Piccadilly",
+                    "location": "\tLondon, United Kingdom",
+                    "latitude": 51.5101,
+                    "longitude": -0.1342,
+                },
+            }
+            csv_text = store.build_export_csv(cam_lookup, include_events=True)
+            reader = csv.DictReader(io.StringIO(csv_text))
+            self.assertEqual(tuple(reader.fieldnames or ()), analytics_storage.EXPORT_CSV_COLUMNS)
+            rows = list(reader)
+
+            rep1_rows = [r for r in rows if r["record_type"] == "saved_report" and r["camera_id"] == "cam-lisbon"]
+            self.assertEqual([r["window"] for r in rep1_rows], ["1m", "15m", "30m", "1h"])
+            row_1h = next(r for r in rep1_rows if r["window"] == "1h")
+            # Negative GPS longitude MUST stay numeric (never formula-prefixed)
+            self.assertEqual(row_1h["latitude"], "38.7223")
+            self.assertEqual(row_1h["longitude"], "-9.1393")
+            self.assertEqual(row_1h["count_in"], "2")
+            self.assertEqual(row_1h["count_out"], "1")
+            self.assertEqual(row_1h["count_total"], "3")
+            self.assertEqual(row_1h["vehicles_in"], "2")
+            self.assertEqual(row_1h["people_out"], "1")
+            self.assertEqual(row_1h["car_in"], "1")
+            self.assertEqual(row_1h["bus_in"], "1")
+            self.assertEqual(row_1h["person_out"], "1")
+
+            # Formula-injection neutralization on text cells (=, +, -, @, \t, \r)
+            self.assertEqual(row_1h["camera_name"], "'=SUM(1,2) Lisbon A5")
+            self.assertEqual(row_1h["location"], "'+Lisbon, Portugal")
+            self.assertEqual(row_1h["note"], "'@check-rush-hour")
+
+            rep2_1h = next(
+                r for r in rows if r["record_type"] == "saved_report" and r["camera_id"] == "cam-london" and r["window"] == "1h"
+            )
+            self.assertEqual(rep2_1h["camera_name"], "'-London Piccadilly")
+            self.assertEqual(rep2_1h["location"], "'\tLondon, United Kingdom")
+            self.assertEqual(rep2_1h["note"], "'+note-shift")
+            self.assertEqual(rep2_1h["longitude"], "-0.1342")
+            self.assertEqual(rep2_1h["truck_in"], "5")
+            self.assertEqual(analytics_storage._csv_safe_text("\rcr-inject"), "'\rcr-inject")
+
+            event_rows = [r for r in rows if r["record_type"] == "crossing_event"]
+            self.assertEqual(len(event_rows), 3)
+            self.assertTrue(all(r["longitude"] == "-9.1393" for r in event_rows))
+
+            self.assertTrue(store.delete_report(rep2["id"]))
+            self.assertFalse(store.delete_report(rep2["id"]))
+            self.assertEqual(len(store.list_reports()), 1)
+        finally:
+            store.close()
+
+    def test_server_location_saved_reports_csv_endpoint_and_public_gps(self) -> None:
+        import csv
+        import io
+
+        # 1. Curated public camera GPS + location (including Space/orbit -> None)
+        lisbon_pub = public_cameras.get_public_camera("pub-pt-lisbon-senhora-monte")
+        self.assertIsNotNone(lisbon_pub)
+        assert lisbon_pub is not None
+        self.assertEqual(lisbon_pub["location"], "Lisbon, Portugal")
+        self.assertAlmostEqual(lisbon_pub["latitude"], 38.7192, places=4)
+        self.assertAlmostEqual(lisbon_pub["longitude"], -9.1328, places=4)
+
+        piccadilly_pub = public_cameras.get_public_camera("pub-traffic-eu-uk-london-piccadilly")
+        self.assertIsNotNone(piccadilly_pub)
+        assert piccadilly_pub is not None
+        self.assertEqual(piccadilly_pub["location"], "London, United Kingdom")
+        self.assertAlmostEqual(piccadilly_pub["latitude"], 51.5101, places=4)
+        self.assertAlmostEqual(piccadilly_pub["longitude"], -0.1342, places=4)
+
+        goes_pub = public_cameras.get_public_camera("pub-sp-goes19-earth")
+        self.assertIsNotNone(goes_pub)
+        assert goes_pub is not None
+        self.assertIsNone(goes_pub["latitude"])
+        self.assertIsNone(goes_pub["longitude"])
+        self.assertEqual(goes_pub["location"], "Earth Orbit, Space")
+
+        search_res = public_cameras.search_public_cameras(query="lisbon", live_apis=False, limit=10)
+        self.assertTrue(search_res["cameras"])
+        for c in search_res["cameras"]:
+            self.assertIn("location", c)
+            self.assertIn("latitude", c)
+            self.assertIn("longitude", c)
+
+        # 2. Live open-data API GPS extractors (TfL, Caltrans, Finland Digitraffic, Singapore LTA)
+        tfl_sample = [
+            {
+                "id": "JamCams_00001.04501",
+                "commonName": "Piccadilly Circus",
+                "lat": 51.510067,
+                "lon": -0.133869,
+                "additionalProperties": [
+                    {"key": "available", "value": "true"},
+                    {"key": "videoUrl", "value": "https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk/test.mp4"},
+                    {"key": "imageUrl", "value": "https://s3-eu-west-1.amazonaws.com/jamcams.tfl.gov.uk/test.jpg"},
+                ],
+            }
+        ]
+        with mock.patch.object(public_cameras, "_http_get_json", return_value=tfl_sample):
+            tfl_cams = public_cameras._fetch_tfl_london()
+        self.assertEqual(len(tfl_cams), 1)
+        self.assertAlmostEqual(tfl_cams[0]["latitude"], 51.510067, places=5)
+        self.assertAlmostEqual(tfl_cams[0]["longitude"], -0.133869, places=5)
+        self.assertEqual(tfl_cams[0]["location"], "London, United Kingdom")
+
+        caltrans_sample = {
+            "data": [
+                {
+                    "cctv": {
+                        "index": "101",
+                        "inService": "true",
+                        "location": {
+                            "nearbyPlace": "Santa Monica",
+                            "locationName": "I-10 McClure",
+                            "latitude": "34.01012",
+                            "longitude": "-118.49123",
+                        },
+                        "imageData": {
+                            "streamingVideoURL": "https://wzmedia.dot.ca.gov/D7/test.m3u8",
+                            "static": {"currentImageURL": "https://cwwp2.dot.ca.gov/data/d7/test.jpg"},
+                        },
+                    }
+                }
+            ]
+        }
+        with mock.patch.object(public_cameras, "_http_get_json", return_value=caltrans_sample):
+            ct_cams = public_cameras._fetch_caltrans_district("D7", "https://example.invalid/d7.json")
+        self.assertEqual(len(ct_cams), 1)
+        self.assertAlmostEqual(ct_cams[0]["latitude"], 34.01012, places=5)
+        self.assertAlmostEqual(ct_cams[0]["longitude"], -118.49123, places=5)
+
+        fi_sample = {
+            "features": [
+                {
+                    "geometry": {"type": "Point", "coordinates": [24.9384, 60.1699, 10.0]},
+                    "properties": {
+                        "collectionStatus": "GATHERING",
+                        "name": "vt1_Helsinki_Center",
+                        "presets": [{"id": "C0150101", "inCollection": True}],
+                    },
+                }
+            ]
+        }
+        with mock.patch.object(public_cameras, "_http_get_json", return_value=fi_sample):
+            fi_cams = public_cameras._fetch_digitraffic_fi()
+        self.assertEqual(len(fi_cams), 1)
+        self.assertAlmostEqual(fi_cams[0]["latitude"], 60.1699, places=4)
+        self.assertAlmostEqual(fi_cams[0]["longitude"], 24.9384, places=4)
+
+        sg_sample = {
+            "items": [
+                {
+                    "cameras": [
+                        {
+                            "camera_id": "1001",
+                            "image": "https://images.data.gov.sg/api/traffic-images/test.jpg",
+                            "location": {"latitude": 1.295313, "longitude": 103.871146},
+                        }
+                    ]
+                }
+            ]
+        }
+        with mock.patch.object(public_cameras, "_http_get_json", return_value=sg_sample):
+            sg_cams = public_cameras._fetch_singapore_lta()
+        self.assertEqual(len(sg_cams), 1)
+        self.assertAlmostEqual(sg_cams[0]["latitude"], 1.295313, places=5)
+        self.assertAlmostEqual(sg_cams[0]["longitude"], 103.871146, places=5)
+        self.assertEqual(sg_cams[0]["location"], "Singapore")
+
+        # 3. Server endpoints: public add GPS copy, PUT/POST location, analytics/save, reports, export.csv
+        cat_engine = public_catalog_engine.PublicCatalogEngine(
+            data_dir=self.data_dir,
+            discover_fn=lambda: [],
+            probe_fn=lambda cam: (True, 10.0, "ok"),
+        )
+        an_storage = analytics_storage.AnalyticsStorage(db_file=self.db_file)
+        inproc_srv = _InProcessDashboardServer(
+            data_file=self.data_file,
+            catalog_engine=cat_engine,
+            analytics_storage_obj=an_storage,
+        )
+        try:
+            st, _, raw = _invoke_server_handler(
+                inproc_srv,
+                "POST",
+                "/api/public-cameras/add",
+                {"id": "pub-pt-lisbon-senhora-monte"},
+            )
+            self.assertEqual(st, 201)
+            added = json.loads(raw)
+            cam_id = added["id"]
+            self.assertEqual(set(added["camera"].keys()), EXPECTED_API_CAMERA_KEYS)
+            self.assertEqual(added["location"], "Lisbon, Portugal")
+            self.assertAlmostEqual(added["latitude"], 38.7192, places=4)
+            self.assertAlmostEqual(added["longitude"], -9.1328, places=4)
+
+            # Update location via PUT
+            st, _, raw = _invoke_server_handler(
+                inproc_srv,
+                "PUT",
+                f"/api/cameras/{cam_id}/location",
+                {
+                    "name": "Lisbon Central Overlook",
+                    "location": "Alfama, Lisbon, Portugal",
+                    "latitude": 38.7223,
+                    "longitude": -9.1393,
+                },
+            )
+            self.assertEqual(st, 200)
+            updated = json.loads(raw)
+            self.assertEqual(updated["name"], "Lisbon Central Overlook")
+            self.assertEqual(updated["location"], "Alfama, Lisbon, Portugal")
+            self.assertEqual(updated["latitude"], 38.7223)
+            self.assertEqual(updated["longitude"], -9.1393)
+
+            # Invalid GPS coordinate rejected with 400
+            st, _, _ = _invoke_server_handler(
+                inproc_srv,
+                "PUT",
+                f"/api/cameras/{cam_id}/location",
+                {"latitude": 99.5},
+            )
+            self.assertEqual(st, 400)
+
+            # Record a crossing event and save count report via POST /api/cameras/{id}/analytics/save
+            an_storage.record_crossing(cam_id, "in", "car", confidence=0.95, track_id=7)
+            st, _, raw = _invoke_server_handler(
+                inproc_srv,
+                "POST",
+                f"/api/cameras/{cam_id}/analytics/save",
+                {"engine": "yolo-onnx", "note": "morning-peak"},
+            )
+            self.assertEqual(st, 201)
+            saved_rep = json.loads(raw)["report"]
+            self.assertEqual(saved_rep["camera_name"], "Lisbon Central Overlook")
+            self.assertEqual(saved_rep["location"], "Alfama, Lisbon, Portugal")
+            self.assertEqual(saved_rep["latitude"], 38.7223)
+            self.assertEqual(saved_rep["longitude"], -9.1393)
+            self.assertEqual(saved_rep["windows"]["1m"]["in"], 1)
+
+            # List saved reports
+            st, _, raw = _invoke_server_handler(inproc_srv, "GET", f"/api/analytics/reports?camera_id={cam_id}")
+            self.assertEqual(st, 200)
+            rep_list = json.loads(raw)
+            self.assertEqual(rep_list["count"], 1)
+            self.assertEqual(rep_list["reports"][0]["id"], saved_rep["id"])
+
+            # Export all data CSV
+            st, hdrs, csv_bytes = _invoke_server_handler(inproc_srv, "GET", "/api/analytics/export.csv")
+            self.assertEqual(st, 200)
+            self.assertIn("text/csv", hdrs.get("content-type", ""))
+            self.assertIn('filename="camguard_counts_all.csv"', hdrs.get("content-disposition", ""))
+            rows = list(csv.DictReader(io.StringIO(csv_bytes.decode("utf-8"))))
+            self.assertTrue(any(r["record_type"] == "saved_report" and r["window"] == "1h" and r["longitude"] == "-9.1393" for r in rows))
+            self.assertTrue(any(r["record_type"] == "crossing_event" and r["object_type"] == "car" for r in rows))
+
+            # Clear GPS via POST /api/cameras/{id}/location and delete report
+            st, _, raw = _invoke_server_handler(
+                inproc_srv,
+                "POST",
+                f"/api/cameras/{cam_id}/location",
+                {"latitude": None, "longitude": None},
+            )
+            self.assertEqual(st, 200)
+            self.assertIsNone(json.loads(raw)["latitude"])
+            self.assertIsNone(json.loads(raw)["longitude"])
+
+            st, _, raw = _invoke_server_handler(inproc_srv, "DELETE", f"/api/analytics/reports/{saved_rep['id']}")
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(raw)["deleted"])
+
+            st, _, _ = _invoke_server_handler(inproc_srv, "DELETE", f"/api/analytics/reports/{saved_rep['id']}")
+            self.assertEqual(st, 404)
+        finally:
+            inproc_srv.close()
 
 
 if __name__ == "__main__":

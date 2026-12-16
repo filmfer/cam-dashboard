@@ -3,7 +3,39 @@
 
   const EVENTS_STORAGE_KEY = "camguard_analytics_events_v1";
   const CONFIGS_STORAGE_KEY = "camguard_analytics_configs_v1";
+  const SAVED_REPORTS_STORAGE_KEY = "camguard_saved_reports_v1";
   const MAX_EVENT_AGE_SEC = 7200; // keep 2h locally so 1h rolling window is always exact
+  const CSV_HEADERS = [
+    "record_type",
+    "timestamp_utc",
+    "camera_id",
+    "camera_name",
+    "location",
+    "latitude",
+    "longitude",
+    "engine",
+    "window",
+    "direction",
+    "object_type",
+    "count_in",
+    "count_out",
+    "count_total",
+    "vehicles_in",
+    "vehicles_out",
+    "people_in",
+    "people_out",
+    "car_in",
+    "car_out",
+    "bus_in",
+    "bus_out",
+    "truck_in",
+    "truck_out",
+    "motorbike_in",
+    "motorbike_out",
+    "person_in",
+    "person_out",
+    "note"
+  ];
   const WINDOW_DEFS = [
     { key: "1m", sec: 60 },
     { key: "15m", sec: 900 },
@@ -88,6 +120,89 @@
     const mm = String(d.getMinutes()).padStart(2, "0");
     const ss = String(d.getSeconds()).padStart(2, "0");
     return `${hh}:${mm}:${ss}`;
+  }
+
+  function parseOptionalCoord(val, min, max) {
+    if (val === undefined || val === null || val === "") return null;
+    const num = Number(val);
+    if (!Number.isFinite(num) || num < min || num > max) return null;
+    return Math.round(num * 1000000) / 1000000;
+  }
+
+  function formatGpsShort(lat, lon) {
+    const nLat = parseOptionalCoord(lat, -90, 90);
+    const nLon = parseOptionalCoord(lon, -180, 180);
+    if (nLat === null || nLon === null) return "";
+    return `${nLat.toFixed(4)}, ${nLon.toFixed(4)}`;
+  }
+
+  function toEpochSec(rawTs) {
+    if (typeof rawTs === "number" && Number.isFinite(rawTs)) {
+      return rawTs > 1e12 ? rawTs / 1000 : rawTs;
+    }
+    if (typeof rawTs === "string" && rawTs.trim()) {
+      const asNum = Number(rawTs);
+      if (Number.isFinite(asNum)) return asNum > 1e12 ? asNum / 1000 : asNum;
+      const ms = Date.parse(rawTs);
+      if (!Number.isNaN(ms)) return ms / 1000;
+    }
+    return Date.now() / 1000;
+  }
+
+  function formatSavedTimestamp(rawTs) {
+    const d = new Date(toEpochSec(rawTs) * 1000);
+    if (Number.isNaN(d.getTime())) return "Just now";
+    const mon = d.toLocaleString(undefined, { month: "short" });
+    const day = String(d.getDate()).padStart(2, "0");
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    const ss = String(d.getSeconds()).padStart(2, "0");
+    return `${mon} ${day}, ${hh}:${mm}:${ss}`;
+  }
+
+  function parseMaybeJson(val, fallback) {
+    if (val && typeof val === "object") return val;
+    if (typeof val === "string" && val.trim()) {
+      try {
+        const parsed = JSON.parse(val);
+        if (parsed && typeof parsed === "object") return parsed;
+      } catch {
+        // ignore
+      }
+    }
+    return fallback;
+  }
+
+  function normalizeReportRecord(raw) {
+    const src = raw && typeof raw === "object" ? raw : {};
+    const windows = parseMaybeJson(src.windows !== undefined ? src.windows : src.windows_json, makeEmptyWindows());
+    const inFrame = parseMaybeJson(src.in_frame !== undefined ? src.in_frame : src.in_frame_json, makeEmptyInFrame());
+    return {
+      id: src.id !== undefined && src.id !== null ? src.id : `local-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+      saved_at: toEpochSec(src.saved_at),
+      camera_id: String(src.camera_id || ""),
+      camera_name: String(src.camera_name || src.camera_id || "Camera"),
+      location: String(src.location || ""),
+      latitude: parseOptionalCoord(src.latitude, -90, 90),
+      longitude: parseOptionalCoord(src.longitude, -180, 180),
+      engine: String(src.engine || ""),
+      windows: windows || makeEmptyWindows(),
+      in_frame: inFrame || makeEmptyInFrame(),
+      note: String(src.note || "")
+    };
+  }
+
+  function csvSafeCell(val, isNumeric = false) {
+    if (val === undefined || val === null || val === "") return "";
+    if (isNumeric) {
+      const num = Number(val);
+      return Number.isFinite(num) ? String(num) : "";
+    }
+    let s = String(val);
+    if (/^[=+\-@\t\r]/.test(s)) {
+      s = `'${s}`;
+    }
+    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   }
 
   function makeEmptyWindow() {
@@ -283,6 +398,16 @@
       this._saveEventsMap();
     },
 
+    getAllEventsMap(nowSec = Date.now() / 1000) {
+      const map = this._loadEventsMap();
+      const out = {};
+      for (const cid of Object.keys(map)) {
+        const list = this.getEvents(cid, nowSec);
+        if (list.length > 0) out[cid] = list;
+      }
+      return out;
+    },
+
     computeWindows(camId, nowSec = Date.now() / 1000) {
       const events = this.getEvents(camId, nowSec);
       const windows = makeEmptyWindows();
@@ -308,6 +433,62 @@
         }
       }
       return windows;
+    }
+  };
+
+  /* --------------------- Persistent Saved Reports Store ---------------------- */
+
+  const SavedReportsStore = {
+    _cache: null,
+
+    _load() {
+      if (Array.isArray(this._cache)) return this._cache;
+      try {
+        const raw = window.localStorage.getItem(SAVED_REPORTS_STORAGE_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        this._cache = Array.isArray(parsed) ? parsed.map((r) => normalizeReportRecord(r)) : [];
+      } catch {
+        this._cache = [];
+      }
+      return this._cache;
+    },
+
+    _save() {
+      try {
+        window.localStorage.setItem(SAVED_REPORTS_STORAGE_KEY, JSON.stringify(this._cache || []));
+      } catch {
+        // ignore quota errors
+      }
+    },
+
+    list(cameraId = null) {
+      const all = this._load().slice().sort((a, b) => (b.saved_at || 0) - (a.saved_at || 0));
+      if (!cameraId) return all;
+      return all.filter((r) => r.camera_id === cameraId);
+    },
+
+    add(reportInput) {
+      const list = this._load();
+      const rec = normalizeReportRecord({
+        ...reportInput,
+        id: reportInput && reportInput.id !== undefined ? reportInput.id : Date.now() + Math.floor(Math.random() * 1000),
+        saved_at: reportInput && reportInput.saved_at ? reportInput.saved_at : Date.now() / 1000
+      });
+      list.unshift(rec);
+      if (list.length > 500) list.length = 500;
+      this._cache = list;
+      this._save();
+      return rec;
+    },
+
+    remove(reportId) {
+      const target = String(reportId);
+      const list = this._load();
+      const next = list.filter((r) => String(r.id) !== target);
+      const removed = next.length !== list.length;
+      this._cache = next;
+      if (removed) this._save();
+      return removed;
     }
   };
 
@@ -1206,6 +1387,8 @@
     backendData: new Map(),
     // Recent crossing items shown in ticker per camId
     recentCrossings: new Map(),
+    // Saved count report snapshots (from SQLite in Local Mode or localStorage in Cloud Mode)
+    savedReports: [],
     // Canvas visual flash animations for open camera
     flashes: [],
     // Drag state on #analytics-canvas
@@ -1249,13 +1432,21 @@
     dom.btnTurnOn = qs("btn-analytics-turn-on");
 
     dom.btnToggle = qs("btn-analytics-toggle");
+    dom.btnSaveData = qs("btn-analytics-save-data");
     dom.btnFlip = qs("btn-analytics-flip");
     dom.btnReset = qs("btn-analytics-reset");
     dom.btnExport = qs("btn-analytics-export");
+    dom.btnExportAll = qs("btn-analytics-export-all");
     dom.countVehicles = qs("analytics-count-vehicles");
     dom.countPeople = qs("analytics-count-people");
     dom.confidence = qs("analytics-confidence");
     dom.confidenceVal = qs("analytics-confidence-val");
+
+    dom.locationInput = qs("analytics-location-input");
+    dom.latInput = qs("analytics-lat-input");
+    dom.lonInput = qs("analytics-lon-input");
+    dom.btnUseGps = qs("btn-analytics-use-gps");
+    dom.btnSaveLocation = qs("btn-analytics-save-location");
 
     dom.inFrameCard = qs("analytics-inframe-card");
     dom.inFrameDot = qs("analytics-inframe-dot");
@@ -1283,6 +1474,9 @@
     dom.typeList = qs("analytics-type-list");
     dom.recentEmpty = qs("analytics-recent-empty");
     dom.recentList = qs("analytics-recent-list");
+    dom.savedCount = qs("analytics-saved-count");
+    dom.savedEmpty = qs("analytics-saved-empty");
+    dom.savedList = qs("analytics-saved-list");
   }
 
   function appBridge() {
@@ -2851,55 +3045,553 @@
     }
   }
 
-  function handleExportCsv() {
+  /* --------------- Camera Location, Saved Reports & CSV Export --------------- */
+
+  function getCameraLocationMeta(cam) {
+    if (!cam) return { location: "", latitude: null, longitude: null };
+    const loc = String(cam.location || "").trim() ||
+      [cam.city, cam.country].map((s) => String(s || "").trim()).filter(Boolean).join(", ");
+    const lat = parseOptionalCoord(cam.latitude, -90, 90);
+    const lon = parseOptionalCoord(cam.longitude, -180, 180);
+    return { location: loc, latitude: lat, longitude: lon };
+  }
+
+  function updateCameraMetaSubtitle(cam) {
+    if (!dom.camMeta || !cam) return;
+    const locMeta = getCameraLocationMeta(cam);
+    const gpsStr = formatGpsShort(locMeta.latitude, locMeta.longitude);
+    const parts = [
+      locMeta.location,
+      gpsStr ? `GPS ${gpsStr}` : "",
+      cam.ip,
+      cam.vendor
+    ].filter(Boolean);
+    dom.camMeta.textContent = parts.join(" \u2022 ") || "Drag A / B handles to align the counting line";
+  }
+
+  function syncLocationInputs(cam) {
+    const locMeta = getCameraLocationMeta(cam);
+    if (dom.locationInput) dom.locationInput.value = locMeta.location;
+    if (dom.latInput) dom.latInput.value = locMeta.latitude !== null ? String(locMeta.latitude) : "";
+    if (dom.lonInput) dom.lonInput.value = locMeta.longitude !== null ? String(locMeta.longitude) : "";
+    if (dom.btnUseGps) {
+      dom.btnUseGps.hidden = !(navigator && navigator.geolocation);
+    }
+  }
+
+  function readLocationInputs() {
+    const location = dom.locationInput ? dom.locationInput.value.trim().slice(0, 160) : "";
+    const rawLat = dom.latInput ? dom.latInput.value.trim() : "";
+    const rawLon = dom.lonInput ? dom.lonInput.value.trim() : "";
+    const latitude = rawLat === "" ? null : parseOptionalCoord(rawLat, -90, 90);
+    const longitude = rawLon === "" ? null : parseOptionalCoord(rawLon, -180, 180);
+    if (rawLat !== "" && latitude === null) {
+      return { ok: false, message: "Latitude must be a number between -90 and 90." };
+    }
+    if (rawLon !== "" && longitude === null) {
+      return { ok: false, message: "Longitude must be a number between -180 and 180." };
+    }
+    return { ok: true, location, latitude, longitude };
+  }
+
+  async function handleSaveLocation() {
+    const camId = studio.openCamId;
+    const app = appBridge();
+    if (!camId || !app) return;
+    const parsed = readLocationInputs();
+    if (!parsed.ok) {
+      app.showToast(parsed.message, "error");
+      return;
+    }
+    if (dom.btnSaveLocation) {
+      dom.btnSaveLocation.disabled = true;
+      dom.btnSaveLocation.textContent = "Saving...";
+    }
+    try {
+      const res = typeof app.updateCameraLocation === "function"
+        ? await app.updateCameraLocation(camId, {
+            location: parsed.location,
+            latitude: parsed.latitude,
+            longitude: parsed.longitude
+          })
+        : { ok: false, message: "Location update helper unavailable." };
+      if (!res.ok) {
+        app.showToast(res.message || "Failed to save location.", "error");
+        return;
+      }
+      const updatedCam = res.camera || getCamera(camId);
+      if (updatedCam) {
+        syncLocationInputs(updatedCam);
+        updateCameraMetaSubtitle(updatedCam);
+      }
+      app.showToast("Saved camera location & GPS coordinates.", "success", 2600);
+    } finally {
+      if (dom.btnSaveLocation) {
+        dom.btnSaveLocation.disabled = false;
+        dom.btnSaveLocation.textContent = "Save Location";
+      }
+    }
+  }
+
+  function handleUseMyGps() {
+    const app = appBridge();
+    if (!navigator || !navigator.geolocation) {
+      if (app) app.showToast("Geolocation is not available in this browser.", "info");
+      return;
+    }
+    if (dom.btnUseGps) {
+      dom.btnUseGps.disabled = true;
+      dom.btnUseGps.textContent = "Locating...";
+    }
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        if (dom.btnUseGps) {
+          dom.btnUseGps.disabled = false;
+          dom.btnUseGps.textContent = "Use My GPS";
+        }
+        const lat = Math.round(pos.coords.latitude * 1000000) / 1000000;
+        const lon = Math.round(pos.coords.longitude * 1000000) / 1000000;
+        if (dom.latInput) dom.latInput.value = String(lat);
+        if (dom.lonInput) dom.lonInput.value = String(lon);
+        if (app) app.showToast(`Filled GPS (${lat.toFixed(4)}, ${lon.toFixed(4)}). Click Save Location to store.`, "info", 3200);
+      },
+      (err) => {
+        if (dom.btnUseGps) {
+          dom.btnUseGps.disabled = false;
+          dom.btnUseGps.textContent = "Use My GPS";
+        }
+        if (app) app.showToast((err && err.message) || "Unable to read device GPS.", "error");
+      },
+      { enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 }
+    );
+  }
+
+  async function loadSavedReports() {
+    const app = appBridge();
+    if (!app) return [];
+    if (!isCloudMode()) {
+      const res = await app.apiRequest("/api/analytics/reports");
+      if (res.ok && res.data && Array.isArray(res.data.reports)) {
+        studio.savedReports = res.data.reports.map((r) => normalizeReportRecord(r));
+        renderSavedReports();
+        return studio.savedReports;
+      }
+    }
+    studio.savedReports = SavedReportsStore.list();
+    renderSavedReports();
+    return studio.savedReports;
+  }
+
+  function renderSavedReports() {
+    if (!dom.savedList || !dom.savedEmpty) return;
+    const reports = Array.isArray(studio.savedReports) ? studio.savedReports : [];
+    if (dom.savedCount) {
+      dom.savedCount.textContent = String(reports.length);
+    }
+
+    if (reports.length === 0) {
+      dom.savedEmpty.hidden = false;
+      dom.savedList.hidden = true;
+      dom.savedList.replaceChildren();
+      return;
+    }
+
+    dom.savedEmpty.hidden = true;
+    dom.savedList.hidden = false;
+    dom.savedList.replaceChildren();
+
+    const frag = document.createDocumentFragment();
+    reports.slice(0, 50).forEach((rep) => {
+      const li = document.createElement("li");
+      li.className = "analytics-saved-item";
+
+      const main = document.createElement("div");
+      main.className = "analytics-saved-main";
+
+      const titleRow = document.createElement("div");
+      titleRow.className = "analytics-saved-title-row";
+
+      const camEl = document.createElement("span");
+      camEl.className = "analytics-saved-cam";
+      camEl.textContent = rep.camera_name || rep.camera_id || "Camera";
+
+      const timeEl = document.createElement("span");
+      timeEl.className = "analytics-saved-time mono";
+      timeEl.textContent = formatSavedTimestamp(rep.saved_at);
+
+      titleRow.append(camEl, timeEl);
+
+      const gpsText = formatGpsShort(rep.latitude, rep.longitude);
+      const subParts = [rep.location, gpsText ? `GPS ${gpsText}` : ""].filter(Boolean);
+      const subEl = document.createElement("div");
+      subEl.className = "analytics-saved-sub";
+      subEl.textContent = subParts.length > 0 ? subParts.join(" \u2022 ") : "No location / GPS set";
+
+      const w1h = (rep.windows && rep.windows["1h"]) || makeEmptyWindow();
+      const countsEl = document.createElement("div");
+      countsEl.className = "analytics-saved-counts mono";
+      countsEl.textContent = `1h: IN ${Number(w1h.in || 0)} / OUT ${Number(w1h.out || 0)} (Total ${Number(w1h.total || 0)})`;
+
+      main.append(titleRow, subEl, countsEl);
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "analytics-saved-del";
+      delBtn.setAttribute("aria-label", `Delete saved report for ${rep.camera_name || rep.camera_id}`);
+      delBtn.title = "Delete saved snapshot";
+      delBtn.textContent = "\u00d7";
+      delBtn.addEventListener("click", () => handleDeleteSavedReport(rep.id));
+
+      li.append(main, delBtn);
+      frag.appendChild(li);
+    });
+
+    dom.savedList.appendChild(frag);
+  }
+
+  async function handleSaveCountData() {
+    const camId = studio.openCamId;
+    const app = appBridge();
+    if (!camId || !app) return;
+    const cam = getCamera(camId);
+    const camName = (cam && (cam.name || cam.ip)) || camId;
+    const snap = getCurrentAnalyticsSnapshot();
+
+    const locParsed = readLocationInputs();
+    if (!locParsed.ok) {
+      app.showToast(locParsed.message, "error");
+      return;
+    }
+
+    // If user edited location/GPS in the modal inputs before saving counts, persist location too
+    if (cam && typeof app.updateCameraLocation === "function") {
+      const prev = getCameraLocationMeta(cam);
+      if (
+        locParsed.location !== prev.location ||
+        locParsed.latitude !== prev.latitude ||
+        locParsed.longitude !== prev.longitude
+      ) {
+        await app.updateCameraLocation(camId, {
+          location: locParsed.location,
+          latitude: locParsed.latitude,
+          longitude: locParsed.longitude
+        });
+        updateCameraMetaSubtitle(getCamera(camId) || cam);
+      }
+    }
+
+    const payload = {
+      camera_name: camName,
+      location: locParsed.location,
+      latitude: locParsed.latitude,
+      longitude: locParsed.longitude,
+      engine: snap.engineLabel || (studio.engineMode === "backend" ? "local_backend" : "browser_ai"),
+      windows: snap.windows || makeEmptyWindows(),
+      in_frame: snap.inFrame || makeEmptyInFrame(),
+      note: ""
+    };
+
+    if (dom.btnSaveData) {
+      dom.btnSaveData.disabled = true;
+      dom.btnSaveData.textContent = "Saving...";
+    }
+
+    try {
+      const w1h = payload.windows["1h"] || makeEmptyWindow();
+      if (!isCloudMode()) {
+        const res = await app.apiRequest(`/api/cameras/${encodeURIComponent(camId)}/analytics/save`, {
+          method: "POST",
+          body: payload
+        });
+        if (res.ok && res.data && res.data.report) {
+          await loadSavedReports();
+          app.showToast(
+            `Saved count snapshot for ${camName} (1h: ${w1h.in || 0} IN / ${w1h.out || 0} OUT).`,
+            "success",
+            3200
+          );
+          return;
+        }
+        if (!res.networkError && res.status >= 400 && res.status !== 404) {
+          app.showToast((res.data && res.data.message) || "Failed to save count snapshot.", "error");
+          return;
+        }
+      }
+
+      // Cloud Mode (Vercel Free) or local fallback -> persist in localStorage
+      SavedReportsStore.add({
+        camera_id: camId,
+        ...payload
+      });
+      studio.savedReports = SavedReportsStore.list();
+      renderSavedReports();
+      app.showToast(
+        `Saved count snapshot for ${camName} (1h: ${w1h.in || 0} IN / ${w1h.out || 0} OUT).`,
+        "success",
+        3200
+      );
+    } finally {
+      if (dom.btnSaveData) {
+        dom.btnSaveData.disabled = false;
+        dom.btnSaveData.textContent = "Save Count Data";
+      }
+    }
+  }
+
+  async function handleDeleteSavedReport(reportId) {
+    const app = appBridge();
+    if (!app || reportId === undefined || reportId === null) return;
+    if (!isCloudMode()) {
+      const res = await app.apiRequest(`/api/analytics/reports/${encodeURIComponent(String(reportId))}`, {
+        method: "DELETE"
+      });
+      if (res.ok) {
+        SavedReportsStore.remove(reportId);
+        await loadSavedReports();
+        app.showToast("Deleted saved count snapshot.", "info", 2200);
+        return;
+      }
+    }
+    SavedReportsStore.remove(reportId);
+    studio.savedReports = SavedReportsStore.list();
+    renderSavedReports();
+    app.showToast("Deleted saved count snapshot.", "info", 2200);
+  }
+
+  function formatCsvRow(cells) {
+    return cells.map(([val, isNum]) => csvSafeCell(val, Boolean(isNum))).join(",");
+  }
+
+  function appendWindowRowsToCsv(lines, recordType, isoTs, meta, engine, windows, note) {
+    const winObj = windows || makeEmptyWindows();
+    ["1m", "15m", "30m", "1h"].forEach((wk) => {
+      const w = winObj[wk] || makeEmptyWindow();
+      const veh = w.vehicles || { in: 0, out: 0 };
+      const ppl = w.people || { in: 0, out: 0 };
+      const by = w.by_type || {};
+      const cCar = by.car || { in: 0, out: 0 };
+      const cBus = by.bus || { in: 0, out: 0 };
+      const cTruck = by.truck || { in: 0, out: 0 };
+      const cMoto = by.motorbike || { in: 0, out: 0 };
+      const cPerson = by.person || { in: 0, out: 0 };
+
+      lines.push(formatCsvRow([
+        [recordType, false],
+        [isoTs, false],
+        [meta.camera_id, false],
+        [meta.camera_name, false],
+        [meta.location, false],
+        [meta.latitude, true],
+        [meta.longitude, true],
+        [engine, false],
+        [wk, false],
+        ["", false],
+        ["all", false],
+        [Number(w.in || 0), true],
+        [Number(w.out || 0), true],
+        [Number(w.total || 0), true],
+        [Number(veh.in || 0), true],
+        [Number(veh.out || 0), true],
+        [Number(ppl.in || 0), true],
+        [Number(ppl.out || 0), true],
+        [Number(cCar.in || 0), true],
+        [Number(cCar.out || 0), true],
+        [Number(cBus.in || 0), true],
+        [Number(cBus.out || 0), true],
+        [Number(cTruck.in || 0), true],
+        [Number(cTruck.out || 0), true],
+        [Number(cMoto.in || 0), true],
+        [Number(cMoto.out || 0), true],
+        [Number(cPerson.in || 0), true],
+        [Number(cPerson.out || 0), true],
+        [note || "", false]
+      ]));
+    });
+  }
+
+  function buildClientExportCsv(filterCamId = null) {
+    const app = appBridge();
+    const camLookup = new Map();
+    if (app && typeof app.getCameras === "function") {
+      app.getCameras().forEach((c) => {
+        if (c && c.id) camLookup.set(c.id, c);
+      });
+    }
+
+    const resolveCamMeta = (cid, fallbackName = "", fallbackLoc = "", fallbackLat = null, fallbackLon = null) => {
+      const cam = camLookup.get(cid) || null;
+      const locMeta = getCameraLocationMeta(cam);
+      const lat = parseOptionalCoord(fallbackLat !== null && fallbackLat !== undefined ? fallbackLat : locMeta.latitude, -90, 90);
+      const lon = parseOptionalCoord(fallbackLon !== null && fallbackLon !== undefined ? fallbackLon : locMeta.longitude, -180, 180);
+      return {
+        camera_id: cid,
+        camera_name: fallbackName || (cam && (cam.name || cam.ip)) || cid,
+        location: fallbackLoc || locMeta.location || "",
+        latitude: lat,
+        longitude: lon
+      };
+    };
+
+    const lines = [CSV_HEADERS.map((h) => csvSafeCell(h, false)).join(",")];
+
+    // 1. Saved count reports (from active list or localStorage)
+    const sourceReports = studio.savedReports.length > 0 && !isCloudMode()
+      ? studio.savedReports
+      : SavedReportsStore.list();
+    const reports = filterCamId
+      ? sourceReports.filter((r) => r.camera_id === filterCamId)
+      : sourceReports;
+
+    reports.forEach((rep) => {
+      const iso = new Date(toEpochSec(rep.saved_at) * 1000).toISOString();
+      const meta = resolveCamMeta(rep.camera_id, rep.camera_name, rep.location, rep.latitude, rep.longitude);
+      appendWindowRowsToCsv(lines, "saved_report", iso, meta, rep.engine || "browser_ai", rep.windows, rep.note || "");
+    });
+
+    // 2. Include live current rolling snapshot when exporting a single camera (or if no saved reports yet)
+    if (filterCamId && studio.openCamId === filterCamId) {
+      const snap = getCurrentAnalyticsSnapshot();
+      const locParsed = readLocationInputs();
+      const meta = resolveCamMeta(
+        filterCamId,
+        "",
+        locParsed.ok ? locParsed.location : "",
+        locParsed.ok ? locParsed.latitude : null,
+        locParsed.ok ? locParsed.longitude : null
+      );
+      appendWindowRowsToCsv(
+        lines,
+        "live_snapshot",
+        new Date().toISOString(),
+        meta,
+        snap.engineLabel || "browser_ai",
+        snap.windows,
+        "Current live rolling window totals"
+      );
+    }
+
+    // 3. Individual crossing events from LocalStore
+    const eventsByCam = filterCamId
+      ? { [filterCamId]: LocalStore.getEvents(filterCamId) }
+      : LocalStore.getAllEventsMap();
+
+    Object.keys(eventsByCam).forEach((cid) => {
+      const events = eventsByCam[cid] || [];
+      if (events.length === 0) return;
+      const meta = resolveCamMeta(cid);
+      events.forEach((evt) => {
+        const cls = normalizeClass(evt.obj_class);
+        const dir = evt.direction === "out" ? "out" : "in";
+        const isIn = dir === "in" ? 1 : 0;
+        const isOut = dir === "out" ? 1 : 0;
+        const isPerson = cls === "person";
+        const iso = new Date(toEpochSec(evt.ts) * 1000).toISOString();
+        const note = evt.track_id ? `track #${evt.track_id} (conf ${evt.confidence || 0})` : "";
+
+        lines.push(formatCsvRow([
+          ["crossing_event", false],
+          [iso, false],
+          [meta.camera_id, false],
+          [meta.camera_name, false],
+          [meta.location, false],
+          [meta.latitude, true],
+          [meta.longitude, true],
+          ["browser_ai", false],
+          ["", false],
+          [dir, false],
+          [cls, false],
+          [isIn, true],
+          [isOut, true],
+          [1, true],
+          [!isPerson ? isIn : 0, true],
+          [!isPerson ? isOut : 0, true],
+          [isPerson ? isIn : 0, true],
+          [isPerson ? isOut : 0, true],
+          [cls === "car" ? isIn : 0, true],
+          [cls === "car" ? isOut : 0, true],
+          [cls === "bus" ? isIn : 0, true],
+          [cls === "bus" ? isOut : 0, true],
+          [cls === "truck" ? isIn : 0, true],
+          [cls === "truck" ? isOut : 0, true],
+          [cls === "motorbike" ? isIn : 0, true],
+          [cls === "motorbike" ? isOut : 0, true],
+          [cls === "person" ? isIn : 0, true],
+          [cls === "person" ? isOut : 0, true],
+          [note, false]
+        ]));
+      });
+    });
+
+    return lines.join("\n");
+  }
+
+  function triggerCsvDownload(csvText, filename) {
+    const blob = new Blob([csvText], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+
+  async function downloadServerCsv(endpointUrl, defaultFilename) {
+    try {
+      const response = await fetch(endpointUrl, { headers: { Accept: "text/csv" } });
+      if (!response.ok) return false;
+      const text = await response.text();
+      if (!text || !text.includes("record_type")) return false;
+      const disp = response.headers.get("content-disposition") || "";
+      const match = disp.match(/filename="?([^";]+)"?/i);
+      const filename = (match && match[1]) || defaultFilename;
+      triggerCsvDownload(text, filename);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function handleExportCsv() {
     const camId = studio.openCamId;
     const app = appBridge();
     if (!camId || !app) return;
     const cam = getCamera(camId);
     const camLabel = (cam && (cam.name || cam.ip)) || camId;
-    const snap = getCurrentAnalyticsSnapshot();
-
-    const csvEscape = (v) => {
-      const s = String(v === undefined || v === null ? "" : v);
-      return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-    };
-
-    const lines = [];
-    lines.push(["Section", "Window / Timestamp", "Category / Direction", "Class", "IN", "OUT", "Total", "Track / Confidence"].map(csvEscape).join(","));
-
-    ["1m", "15m", "30m", "1h"].forEach((wk) => {
-      const w = snap.windows[wk] || makeEmptyWindow();
-      lines.push(["Summary", wk, "All", "all", w.in, w.out, w.total, ""].map(csvEscape).join(","));
-      lines.push(["Summary", wk, "Vehicles", "vehicles", w.vehicles.in, w.vehicles.out, w.vehicles.total, ""].map(csvEscape).join(","));
-      lines.push(["Summary", wk, "People", "people", w.people.in, w.people.out, w.people.total, ""].map(csvEscape).join(","));
-      ALL_CLASSES.forEach((cls) => {
-        const t = w.by_type[cls] || { in: 0, out: 0, total: 0 };
-        if (t.total > 0) {
-          lines.push(["ByType", wk, CLASS_META[cls].group, cls, t.in, t.out, t.total, ""].map(csvEscape).join(","));
-        }
-      });
-    });
-
-    if (studio.engineMode === "browser") {
-      const events = LocalStore.getEvents(camId);
-      events.forEach((e) => {
-        const iso = new Date(e.ts * 1000).toISOString();
-        lines.push(["Event", iso, e.direction, e.obj_class, e.direction === "in" ? 1 : 0, e.direction === "out" ? 1 : 0, 1, `#${e.track_id || 0} (${e.confidence})`].map(csvEscape).join(","));
-      });
-    }
-
-    const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
     const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
     const safeName = String(camLabel).toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "camera";
-    a.href = url;
-    a.download = `camguard-analytics-${safeName}-${stamp}.csv`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+    const filename = `camguard-counts-${safeName}-${stamp}.csv`;
+
+    if (!isCloudMode() && studio.engineMode === "backend") {
+      const ok = await downloadServerCsv(`/api/analytics/export.csv?camera_id=${encodeURIComponent(camId)}`, filename);
+      if (ok) {
+        app.showToast(`Exported CSV counts for ${camLabel}.`, "success", 2600);
+        return;
+      }
+    }
+
+    const csv = buildClientExportCsv(camId);
+    triggerCsvDownload(csv, filename);
     app.showToast(`Exported CSV counts for ${camLabel}.`, "success", 2600);
+  }
+
+  async function handleExportAllCsv() {
+    const app = appBridge();
+    if (!app) return;
+    const filename = "camguard_counts_all.csv";
+
+    if (!isCloudMode()) {
+      const ok = await downloadServerCsv("/api/analytics/export.csv", filename);
+      if (ok) {
+        app.showToast("Exported all saved count reports & events (camguard_counts_all.csv).", "success", 2800);
+        return;
+      }
+    }
+
+    const csv = buildClientExportCsv(null);
+    triggerCsvDownload(csv, filename);
+    app.showToast("Exported all cameras count data (camguard_counts_all.csv).", "success", 2800);
   }
 
   async function selectEngineMode(nextMode, isUserAction = true) {
@@ -2923,6 +3615,7 @@
       }
     }
     renderAnalyticsDashboard();
+    loadSavedReports();
   }
 
   /* ----------------------- Camera Card Active Pills -------------------------- */
@@ -2981,7 +3674,8 @@
 
     // Header info & stream badge
     dom.camName.textContent = cam.name || cam.ip || cam.id;
-    dom.camMeta.textContent = [cam.ip, cam.vendor, cam.model].filter(Boolean).join(" \u2022 ") || "Drag A / B handles to align the counting line";
+    updateCameraMetaSubtitle(cam);
+    syncLocationInputs(cam);
 
     const streamType = app.detectCameraStreamType(cam);
     const streamMeta = app.getStreamTypeMeta(streamType);
@@ -3035,6 +3729,7 @@
     }
 
     renderAnalyticsDashboard();
+    loadSavedReports();
   }
 
   function onModalClosed() {
@@ -3050,6 +3745,7 @@
     if (studio.openCamId && dom.modal && !dom.modal.hidden) {
       const cam = getCamera(studio.openCamId);
       if (cam) {
+        updateCameraMetaSubtitle(cam);
         updateModalFeedMedia(cam);
         renderAnalyticsDashboard();
       } else {
@@ -3090,6 +3786,9 @@
     if (dom.btnToggle) {
       dom.btnToggle.addEventListener("click", handleToggleCounting);
     }
+    if (dom.btnSaveData) {
+      dom.btnSaveData.addEventListener("click", handleSaveCountData);
+    }
     if (dom.btnFlip) {
       dom.btnFlip.addEventListener("click", handleFlipDirection);
     }
@@ -3098,6 +3797,15 @@
     }
     if (dom.btnExport) {
       dom.btnExport.addEventListener("click", handleExportCsv);
+    }
+    if (dom.btnExportAll) {
+      dom.btnExportAll.addEventListener("click", handleExportAllCsv);
+    }
+    if (dom.btnSaveLocation) {
+      dom.btnSaveLocation.addEventListener("click", handleSaveLocation);
+    }
+    if (dom.btnUseGps) {
+      dom.btnUseGps.addEventListener("click", handleUseMyGps);
     }
     if (dom.countVehicles) {
       dom.countVehicles.addEventListener("change", handleFilterSettingChange);
@@ -3201,6 +3909,7 @@
 
   window.CamGuardAnalytics = {
     open: openStudio,
+    exportAllCsv: handleExportAllCsv,
     onModalClosed,
     onCamerasUpdated,
     onCameraRemoved,

@@ -105,6 +105,7 @@
     dom.scanIcon = qs("scan-icon");
     dom.scanBtnText = qs("scan-btn-text");
     dom.btnPublicCams = qs("btn-public-cams");
+    dom.btnTopbarExportCsv = qs("btn-topbar-export-csv");
     dom.btnAddCamera = qs("btn-add-camera");
 
     dom.searchInput = qs("search-input");
@@ -756,6 +757,20 @@
     loader.src = url;
   }
 
+  function parseOptionalCoord(val, min, max) {
+    if (val === undefined || val === null || val === "") return null;
+    const num = Number(val);
+    if (!Number.isFinite(num) || num < min || num > max) return null;
+    return Math.round(num * 1000000) / 1000000;
+  }
+
+  function buildLocationLabel(src) {
+    if (!src || typeof src !== "object") return "";
+    const direct = String(src.location || "").trim();
+    if (direct) return direct;
+    return [src.city, src.country].map((s) => String(s || "").trim()).filter(Boolean).join(", ");
+  }
+
   function normalizeCloudCamera(raw) {
     const src = raw && typeof raw === "object" ? raw : {};
     const streamUrl = String(src.stream_url || "").trim();
@@ -767,6 +782,17 @@
       : `cam-cloud-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
     const enabled = src.enabled !== undefined ? Boolean(src.enabled) : true;
     const cityCountry = [src.city, src.country].filter(Boolean).join(", ");
+    const locationStr = buildLocationLabel(src);
+    const latitude = parseOptionalCoord(
+      src.latitude !== undefined ? src.latitude : src.lat,
+      -90,
+      90
+    );
+    const longitude = parseOptionalCoord(
+      src.longitude !== undefined ? src.longitude : (src.lon !== undefined ? src.lon : src.lng),
+      -180,
+      180
+    );
     const protos = Array.isArray(src.protocols) && src.protocols.length
       ? src.protocols.map((p) => String(p))
       : [detectedType.toUpperCase(), "PUBLIC"];
@@ -778,6 +804,9 @@
       mac: "",
       vendor: String(src.vendor || src.provider || "Public Feed").trim(),
       model: String(src.model || cityCountry || src.region || "").trim(),
+      location: locationStr,
+      latitude,
+      longitude,
       stream_url: streamUrl || snapshotUrl,
       snapshot_url: snapshotUrl,
       stream_type: detectedType,
@@ -802,6 +831,67 @@
       provider: String(src.provider || "").trim(),
       attribution: String(src.attribution || "").trim()
     };
+  }
+
+  async function updateCameraLocation(camId, updates = {}) {
+    const cam = state.cameraMap.get(camId);
+    if (!cam) {
+      return { ok: false, message: "Camera not found." };
+    }
+    const cleanLoc = updates.location !== undefined ? String(updates.location || "").trim().slice(0, 160) : (cam.location || "");
+    const rawLat = updates.latitude;
+    const rawLon = updates.longitude;
+    const lat = rawLat === "" || rawLat === null || rawLat === undefined
+      ? null
+      : parseOptionalCoord(rawLat, -90, 90);
+    const lon = rawLon === "" || rawLon === null || rawLon === undefined
+      ? null
+      : parseOptionalCoord(rawLon, -180, 180);
+
+    if (rawLat !== "" && rawLat !== null && rawLat !== undefined && lat === null) {
+      return { ok: false, message: "Latitude must be between -90 and 90." };
+    }
+    if (rawLon !== "" && rawLon !== null && rawLon !== undefined && lon === null) {
+      return { ok: false, message: "Longitude must be between -180 and 180." };
+    }
+
+    if (state.cloudMode) {
+      cam.location = cleanLoc;
+      cam.latitude = lat;
+      cam.longitude = lon;
+      if (typeof updates.name === "string" && updates.name.trim()) {
+        cam.name = updates.name.trim();
+      }
+      saveCloudCameras();
+      syncCloudCamerasToUI();
+      return { ok: true, camera: cam };
+    }
+
+    const body = { location: cleanLoc, latitude: lat, longitude: lon };
+    if (typeof updates.name === "string" && updates.name.trim()) {
+      body.name = updates.name.trim();
+    }
+    const res = await apiRequest(`/api/cameras/${encodeURIComponent(camId)}/location`, {
+      method: "PUT",
+      body
+    });
+    if (!res.ok) {
+      return { ok: false, message: getErrorMessage(res, "Failed to update camera location.") };
+    }
+    const updated = (res.data && (res.data.camera || (res.data.id ? res.data : null))) || null;
+    if (updated) {
+      Object.assign(cam, {
+        location: updated.location !== undefined ? updated.location : cleanLoc,
+        latitude: updated.latitude !== undefined ? updated.latitude : lat,
+        longitude: updated.longitude !== undefined ? updated.longitude : lon
+      });
+    } else {
+      cam.location = cleanLoc;
+      cam.latitude = lat;
+      cam.longitude = lon;
+    }
+    await fetchCameras(true);
+    return { ok: true, camera: state.cameraMap.get(camId) || cam };
   }
 
   function loadCloudCamerasFromStorage() {
@@ -3641,6 +3731,23 @@
         existing.enabled = true;
         existing.state = "live";
         existing.error = null;
+        if (!existing.location) {
+          existing.location = buildLocationLabel(pubCam);
+        }
+        if (existing.latitude === null || existing.latitude === undefined) {
+          existing.latitude = parseOptionalCoord(
+            pubCam.latitude !== undefined ? pubCam.latitude : pubCam.lat,
+            -90,
+            90
+          );
+        }
+        if (existing.longitude === null || existing.longitude === undefined) {
+          existing.longitude = parseOptionalCoord(
+            pubCam.longitude !== undefined ? pubCam.longitude : (pubCam.lon !== undefined ? pubCam.lon : pubCam.lng),
+            -180,
+            180
+          );
+        }
         state.cloudFallbackIds.delete(existing.id);
         bumpStreamToken(existing.id);
         saveCloudCameras();
@@ -3753,6 +3860,17 @@
 
     dom.btnPublicCams.addEventListener("click", openPublicCamsModal);
     dom.btnEmptyPublic.addEventListener("click", openPublicCamsModal);
+    if (dom.btnTopbarExportCsv) {
+      dom.btnTopbarExportCsv.addEventListener("click", () => {
+        if (window.CamGuardAnalytics && typeof window.CamGuardAnalytics.exportAllCsv === "function") {
+          window.CamGuardAnalytics.exportAllCsv();
+        } else if (!state.cloudMode) {
+          window.location.assign("/api/analytics/export.csv");
+        } else {
+          showToast("Traffic analytics module is still loading.", "info");
+        }
+      });
+    }
     if (dom.btnCloudBrowse) {
       dom.btnCloudBrowse.addEventListener("click", openPublicCamsModal);
     }
@@ -4073,7 +4191,8 @@
     showToast,
     openModal,
     closeModal,
-    toggleCamera
+    toggleCamera,
+    updateCameraLocation
   };
 
   if (document.readyState === "loading") {

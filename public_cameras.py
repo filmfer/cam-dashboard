@@ -20,6 +20,7 @@ from __future__ import annotations
 import concurrent.futures
 import gzip
 import json
+import math
 import os
 import re
 import ssl
@@ -355,6 +356,334 @@ _SEARCH_SYNONYMS: dict[str, str] = {
 
 
 # ---------------------------------------------------------------------------
+# GPS Parsing, Location Formatting & Curated Coordinate Lookups
+# ---------------------------------------------------------------------------
+
+_WKT_POINT_RE = re.compile(
+    r"POINT\s*\(\s*([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+
+
+def _parse_gps(lat_val: Any, lon_val: Any) -> tuple[float | None, float | None]:
+    """Parse and validate a (latitude, longitude) pair, rejecting invalid or (0, 0) sentinels."""
+    if lat_val is None or lon_val is None:
+        return None, None
+    if isinstance(lat_val, bool) or isinstance(lon_val, bool):
+        return None, None
+    try:
+        lat = float(lat_val)
+        lon = float(lon_val)
+    except (TypeError, ValueError):
+        return None, None
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+        return None, None
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+        return None, None
+    if lat == 0.0 and lon == 0.0:
+        return None, None
+    return lat, lon
+
+
+def _extract_geojson_coords(geom: Any) -> tuple[float | None, float | None]:
+    """Extract (latitude, longitude) from a GeoJSON geometry dict or [lon, lat] sequence."""
+    if isinstance(geom, dict):
+        coords = geom.get("coordinates")
+    elif isinstance(geom, (list, tuple)):
+        coords = geom
+    else:
+        return None, None
+    if isinstance(coords, (list, tuple)) and len(coords) >= 2:
+        return _parse_gps(coords[1], coords[0])
+    return None, None
+
+
+def _extract_wkt_point(wkt: Any) -> tuple[float | None, float | None]:
+    """Extract (latitude, longitude) from WKT 'POINT (lon lat)'."""
+    if not isinstance(wkt, str) or not wkt:
+        return None, None
+    m = _WKT_POINT_RE.search(wkt)
+    if not m:
+        return None, None
+    return _parse_gps(m.group(2), m.group(1))
+
+
+def _format_location(city: str, country: str, region: str = "") -> str:
+    """Build a clean human-readable location label like 'London, United Kingdom'."""
+    c = str(city or "").strip()
+    co = str(country or "").strip()
+    r = str(region or "").strip()
+    if c and co:
+        if c.lower() == co.lower():
+            return c
+        return f"{c}, {co}"
+    return c or co or r
+
+
+# Exact landmark / junction GPS coordinates for featured & major curated cameras
+_CURATED_EXACT_COORDS: dict[str, tuple[float, float]] = {
+    # Portugal & Azores & Madeira
+    "pub-pt-lisbon-senhora-monte": (38.7192, -9.1328),
+    "pub-traffic-eu-pt-lisbon-a5-miraflores": (38.7142, -9.2225),
+    "pub-traffic-eu-pt-lisbon-a5-estadio": (38.7097, -9.2608),
+    "pub-pt-porto-douro": (41.1429, -8.6114),
+    "pub-pt-matosinhos-coast": (41.1820, -8.6896),
+    "pub-pt-azores-angra": (38.6558, -27.2194),
+    "pub-pt-azores-pdl": (37.7412, -25.6756),
+    "pub-pt-madeira-machico": (32.6496, -16.9087),
+    "pub-pt-madeira-portosanto": (33.0622, -16.3340),
+    "pub-pt-nazare-suberco": (39.6050, -9.0764),
+    "pub-pt-coimbra-city": (40.2033, -8.4103),
+    "pub-pt-setubal-sado": (38.5244, -8.8882),
+    "pub-pt-portimao-algarve": (37.1180, -8.5360),
+    "pub-pt-albufeira-algarve": (37.0882, -8.2503),
+    "pub-pt-faro-algarve": (37.0133, -7.9348),
+    "pub-pt-lagos-algarve": (37.1028, -8.6730),
+    # London featured live traffic video cameras (TfL JamCams)
+    "pub-traffic-eu-uk-london-piccadilly": (51.5101, -0.1342),
+    "pub-traffic-eu-uk-london-oxford-st": (51.5142, -0.1538),
+    "pub-traffic-eu-uk-london-hyde-park": (51.5027, -0.1527),
+    "pub-traffic-eu-uk-london-victoria-embankment": (51.5074, -0.1225),
+    "pub-traffic-eu-uk-london-euston-rd": (51.5246, -0.1419),
+    "pub-live-eu-uk-london-tower-bridge": (51.5055, -0.0754),
+    "pub-live-eu-uk-london-westminster-bridge": (51.5007, -0.1219),
+    "pub-live-eu-uk-london-waterloo": (51.5032, -0.1123),
+    "pub-live-eu-uk-london-trafalgar-greenwich": (51.4834, -0.0046),
+    "pub-live-eu-uk-london-victoria": (51.4966, -0.1419),
+    "pub-live-eu-uk-london-marble-arch": (51.5132, -0.1586),
+    "pub-live-eu-uk-london-camden": (51.5390, -0.1426),
+    "pub-live-eu-uk-london-blackfriars": (51.5038, -0.1046),
+    # California / US featured
+    "pub-traffic-am-ca-d7-101": (34.0101, -118.4912),
+    "pub-sp-maunakea-cfht": (19.8253, -155.4689),
+    # Iconic European landmarks
+    "pub-eu-rome-repubblica": (41.9026, 12.4962),
+    "pub-eu-venice-lagoon": (45.4519, 12.5078),
+    "pub-eu-chamonix-montblanc": (45.8787, 6.8875),
+    "pub-eu-zermatt-matterhorn": (46.0207, 7.7491),
+    "pub-eu-gornergrat-matterhorn": (45.9831, 7.7847),
+    "pub-eu-zurich-skyline": (47.3769, 8.5417),
+}
+
+# City-level GPS lookup for curated cameras (normalized city -> (lat, lon))
+# Intentionally excludes Space/orbit entries ("earth orbit", "solar orbit").
+_CITY_COORDS: dict[str, tuple[float, float]] = {
+    "lisbon": (38.7223, -9.1393),
+    "porto": (41.1579, -8.6291),
+    "matosinhos": (41.1820, -8.6896),
+    "cascais": (38.6979, -9.4215),
+    "angra do heroismo": (38.6558, -27.2194),
+    "ponta delgada": (37.7412, -25.6756),
+    "funchal": (32.6669, -16.9241),
+    "porto santo": (33.0622, -16.3340),
+    "nazare": (39.6012, -9.0706),
+    "coimbra": (40.2033, -8.4103),
+    "braga": (41.5454, -8.4265),
+    "setubal": (38.5244, -8.8882),
+    "portimao": (37.1362, -8.5377),
+    "albufeira": (37.0891, -8.2479),
+    "faro": (37.0194, -7.9304),
+    "lagos": (37.1028, -8.6730),
+    "london": (51.5074, -0.1278),
+    "cardiff": (51.4816, -3.1791),
+    "newport": (51.5842, -2.9977),
+    "rome": (41.9028, 12.4964),
+    "venice": (45.4408, 12.3155),
+    "genoa": (44.4056, 8.9463),
+    "turin": (45.0703, 7.6869),
+    "trieste": (45.6495, 13.7768),
+    "cortina d'ampezzo": (46.5405, 12.1357),
+    "courmayeur": (45.7969, 6.9689),
+    "bardolino": (45.5476, 10.7219),
+    "malcesine": (45.7647, 10.8104),
+    "sexten": (46.7019, 12.3506),
+    "merano": (46.6713, 11.1594),
+    "bolzano": (46.4983, 11.3548),
+    "brennero": (47.0033, 11.5056),
+    "trento": (46.0748, 11.1217),
+    "verona": (45.4384, 10.9916),
+    "chamonix": (45.9237, 6.8694),
+    "courchevel": (45.4150, 6.6347),
+    "tignes": (45.4683, 6.9056),
+    "val d'isere": (45.4480, 6.9797),
+    "lyon": (45.7640, 4.8357),
+    "chambery": (45.5646, 5.9178),
+    "valence": (44.9334, 4.8924),
+    "zermatt": (46.0207, 7.7491),
+    "zurich": (47.3769, 8.5417),
+    "bern": (46.9480, 7.4474),
+    "montreux": (46.4312, 6.9107),
+    "lucerne": (47.0502, 8.3093),
+    "lugano": (46.0037, 8.9511),
+    "interlaken": (46.6863, 7.8632),
+    "davos": (46.8027, 9.8360),
+    "engelberg": (46.8211, 8.4013),
+    "munich": (48.1351, 11.5820),
+    "vienna": (48.2082, 16.3738),
+    "innsbruck": (47.2692, 11.4041),
+    "salzburg": (47.8095, 13.0550),
+    "heiligenblut": (47.0402, 12.8423),
+    "bilbao": (43.2630, -2.9350),
+    "malaga": (36.7213, -4.4214),
+    "la palma": (28.6835, -17.7642),
+    "baqueira": (42.6994, 0.9336),
+    "prague": (50.0755, 14.4378),
+    "rotterdam": (51.9244, 4.4777),
+    "warsaw": (52.2297, 21.0122),
+    "dubrovnik": (42.6507, 18.0944),
+    "rovinj": (45.0812, 13.6387),
+    "ljubljana": (46.0569, 14.5058),
+    "luxembourg": (49.6116, 6.1319),
+    "waterloo": (50.7147, 4.3991),
+    "liege": (50.6326, 5.5797),
+    "charleroi": (50.4108, 4.4446),
+    "bastogne": (50.0005, 5.7185),
+    "oslo": (59.9139, 10.7522),
+    "tromso": (69.6492, 18.9553),
+    "nordkapp": (71.1695, 25.7832),
+    "longyearbyen": (78.2232, 15.6267),
+    "loen": (61.8705, 6.8587),
+    "andalsnes": (62.5675, 7.6871),
+    "stockholm": (59.3293, 18.0686),
+    "helsinki": (60.1699, 24.9384),
+    "espoo": (60.2055, 24.6559),
+    "tampere": (61.4978, 23.7610),
+    "turku": (60.4518, 22.2666),
+    "rovaniemi": (66.5039, 25.7294),
+    "sodankyla": (67.4160, 26.5890),
+    "enontekio": (68.3858, 23.6322),
+    "reykjavik": (64.1466, -21.9426),
+    "akureyri": (65.6885, -18.1262),
+    "keflavik": (64.0049, -22.5624),
+    "hveragerdi": (64.0003, -21.1833),
+    "vilnius": (54.6872, 25.2797),
+    "kaunas": (54.8985, 23.9036),
+    "klaipeda": (55.7033, 21.1443),
+    "antalya": (36.8969, 30.7133),
+    # North America
+    "santa monica": (34.0195, -118.4912),
+    "los angeles": (34.0522, -118.2437),
+    "north hollywood": (34.1870, -118.3813),
+    "san francisco": (37.7749, -122.4194),
+    "san diego": (32.7157, -117.1611),
+    "sacramento": (38.5816, -121.4944),
+    "eureka": (40.8021, -124.1637),
+    "salinas": (36.6777, -121.6555),
+    "san luis obispo": (35.2828, -120.6596),
+    "montclair": (34.0775, -117.6898),
+    "lathrop": (37.8227, -121.2766),
+    "lebec": (34.8414, -118.8654),
+    "buena park": (33.8675, -117.9981),
+    "orange": (33.7879, -117.8531),
+    "emeryville": (37.8313, -122.2852),
+    "walnut creek": (37.9101, -122.0652),
+    "antioch": (38.0049, -121.8058),
+    "new york": (40.7128, -74.0060),
+    "boston": (42.3601, -71.0589),
+    "philadelphia": (39.9526, -75.1652),
+    "seattle": (47.6062, -122.3321),
+    "bainbridge island": (47.6262, -122.5212),
+    "port angeles": (48.1181, -123.4307),
+    "austin": (30.2672, -97.7431),
+    "las vegas": (36.1699, -115.1398),
+    "reno": (39.5296, -119.8138),
+    "winnemucca": (40.9730, -117.7357),
+    "atlanta": (33.7490, -84.3880),
+    "sarasota": (27.3364, -82.5307),
+    "key west": (24.5551, -81.7800),
+    "new orleans": (29.9511, -90.0715),
+    "shreveport": (32.5252, -93.7502),
+    "des moines": (41.5868, -93.6250),
+    "council bluffs": (41.2619, -95.8608),
+    "cedar rapids": (41.9779, -91.6656),
+    "iowa city": (41.6611, -91.5302),
+    "sioux city": (42.4963, -96.4049),
+    "wilmington": (39.7447, -75.5484),
+    "dover": (39.1582, -75.5244),
+    "bethany beach": (38.5396, -75.0552),
+    "fenwick island": (38.4623, -75.0513),
+    "aspen": (39.1911, -106.8175),
+    "jackson": (43.4799, -110.7624),
+    "salt lake city": (40.7608, -111.8910),
+    "killington": (43.6045, -72.8201),
+    "honolulu": (21.3069, -157.8583),
+    "kilauea": (19.4069, -155.2834),
+    "mauna loa": (19.4721, -155.5922),
+    "mauna kea": (19.8207, -155.4681),
+    "yosemite": (37.8651, -119.5383),
+    "sequoia": (36.4864, -118.5658),
+    "joshua tree": (33.8734, -115.9010),
+    "bryce canyon": (37.5930, -112.1871),
+    "big bend": (29.2498, -103.2502),
+    "acadia": (44.3386, -68.2733),
+    "denali": (63.1148, -151.1926),
+    "mount rainier": (46.8523, -121.7603),
+    "shenandoah": (38.5326, -78.4353),
+    "safford": (32.8340, -109.7076),
+    "toronto": (43.6532, -79.3832),
+    "vancouver": (49.2827, -123.1207),
+    "calgary": (51.0447, -114.0719),
+    "banff": (51.1784, -115.5708),
+    "canmore": (51.0884, -115.3479),
+    "whistler": (50.1163, -122.9574),
+    "revelstoke": (50.9981, -118.1957),
+    "chatham-kent": (42.4048, -82.1910),
+    "essex": (42.1743, -82.8213),
+    "southern interior": (50.6745, -120.3273),
+    "puerto plata": (19.7934, -70.6884),
+    # South America
+    "rio de janeiro": (-22.9068, -43.1729),
+    "sao paulo": (-23.5505, -46.6333),
+    "sao jose dos campos": (-23.2237, -45.9009),
+    "taubate": (-23.0205, -45.5565),
+    "itatiaia": (-22.4959, -44.5625),
+    "atacama": (-23.0234, -67.7538),
+    "antofagasta": (-24.6272, -70.4042),
+    "la silla": (-29.2563, -70.7380),
+    # Asia
+    "hong kong": (22.3193, 114.1694),
+    "singapore": (1.3521, 103.8198),
+    "mount fuji": (35.3606, 138.7274),
+    "niigata": (37.9162, 139.0364),
+    "yuzawa": (36.9347, 138.8136),
+    "nagaoka": (37.4462, 138.8514),
+    "joetsu": (37.1479, 138.2361),
+    "maizuru": (35.4748, 135.3860),
+    "namche bazaar": (27.8069, 86.7140),
+    "qusar": (41.4275, 48.4302),
+    # Africa & Middle East
+    "dubai": (25.2048, 55.2708),
+    "cairo": (30.0444, 31.2357),
+    "jerusalem": (31.7683, 35.2137),
+    "cape town": (-33.9249, 18.4241),
+    "johannesburg": (-26.2041, 28.0473),
+    "pretoria": (-25.7479, 28.2293),
+    "durban": (-29.8587, 31.0218),
+    # Oceania
+    "sydney": (-33.8688, 151.2093),
+    "brisbane": (-27.4705, 153.0260),
+    "hobart": (-42.8821, 147.3272),
+    "wollongong": (-34.4278, 150.8931),
+    "falls creek": (-36.8639, 147.2836),
+    "auckland": (-36.8485, 174.7633),
+    "wellington": (-41.2865, 174.7762),
+    "christchurch": (-43.5321, 172.6362),
+    "queenstown": (-45.0312, 168.6626),
+    "mount ruapehu": (-39.2817, 175.5685),
+    "mount taranaki": (-39.2966, 174.0634),
+    "mount tongariro": (-39.1302, 175.6416),
+    "mount ngauruhoe": (-39.1568, 175.6321),
+    "raoul island": (-29.2700, -177.9200),
+    # Antarctica
+    "mcmurdo station": (-77.8419, 166.6863),
+    "south pole": (-90.0, 0.0),
+    "palmer station": (-64.7742, -64.0531),
+    "atka bay": (-70.6667, -8.2667),
+    "southern ocean": (-60.0, 0.0),
+}
+
+
+# ---------------------------------------------------------------------------
 # Curated Verified Catalog (every URL live-verified HTTPS 200 OK JPEG/PNG/HLS)
 # ---------------------------------------------------------------------------
 
@@ -373,13 +702,28 @@ def _entry(
     attribution: str = "Official public webcam",
     tags: str = "",
     curated: bool = True,
+    location: str | None = None,
+    latitude: float | None = None,
+    longitude: float | None = None,
 ) -> dict[str, Any]:
+    lat, lon = _parse_gps(latitude, longitude)
+    if lat is None and curated:
+        city_norm = _normalize_text(city)
+        country_norm = _normalize_text(country)
+        if country_norm != "space" and city_norm not in ("earth orbit", "solar orbit"):
+            coords = _CURATED_EXACT_COORDS.get(cam_id) or _CITY_COORDS.get(city_norm)
+            if coords is not None:
+                lat, lon = coords
+    loc_label = str(location).strip() if location else _format_location(city, country, region)
     return {
         "id": cam_id,
         "name": name,
         "city": city,
         "country": country,
         "region": region,
+        "location": loc_label,
+        "latitude": lat,
+        "longitude": lon,
         "category": category,
         "provider": provider,
         "stream_url": stream_url,
@@ -4318,18 +4662,32 @@ def _merge_health_overlay(base_cam: dict[str, Any], overlay: dict[str, Any] | No
                 merged[key] = overlay[key]
         if overlay.get("_tags") and not merged.get("_tags"):
             merged["_tags"] = overlay["_tags"]
+        if overlay.get("location") and not merged.get("location"):
+            merged["location"] = overlay["location"]
+        if merged.get("latitude") is None and overlay.get("latitude") is not None:
+            merged["latitude"] = overlay["latitude"]
+        if merged.get("longitude") is None and overlay.get("longitude") is not None:
+            merged["longitude"] = overlay["longitude"]
     return _ensure_health_fields(merged)
 
 
 def _public_record(cam: dict[str, Any]) -> dict[str, Any]:
     """Return a clean public-facing camera dictionary without internal keys."""
     enriched = _ensure_health_fields(cam)
+    city = str(enriched.get("city", "") or "")
+    country = str(enriched.get("country", "") or "")
+    region = str(enriched.get("region", "Europe") or "Europe")
+    location_str = str(enriched.get("location") or "").strip() or _format_location(city, country, region)
+    lat, lon = _parse_gps(enriched.get("latitude"), enriched.get("longitude"))
     return {
         "id": enriched["id"],
         "name": enriched["name"],
-        "city": enriched.get("city", ""),
-        "country": enriched.get("country", ""),
-        "region": enriched.get("region", "Europe"),
+        "city": city,
+        "country": country,
+        "region": region,
+        "location": location_str,
+        "latitude": lat,
+        "longitude": lon,
         "category": enriched.get("category", "scenic"),
         "provider": enriched.get("provider", "Public Webcam"),
         "stream_url": enriched["stream_url"],
@@ -4535,6 +4893,7 @@ def _fetch_digitraffic_fi() -> list[dict[str, Any]]:
             city = tokens[0] if tokens else "Finland"
             display_name = raw_name.replace("_", " ")
         img_url = f"https://weathercam.digitraffic.fi/{preset_id}.jpg"
+        lat, lon = _extract_geojson_coords(feat.get("geometry"))
         results.append(
             _entry(
                 f"pub-fi-{preset_id.lower()}",
@@ -4548,6 +4907,8 @@ def _fetch_digitraffic_fi() -> list[dict[str, Any]]:
                 attribution="Public open-data road weathercam (Fintraffic CC BY 4.0)",
                 tags=f"finland suomi traffic highway {raw_name.replace('_', ' ')}",
                 curated=False,
+                latitude=lat,
+                longitude=lon,
             )
         )
     return results
@@ -4580,6 +4941,7 @@ def _fetch_tfl_london() -> list[dict[str, Any]]:
             continue
         cam_id = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(place.get("id") or "")).strip("-").lower()
         common_name = str(place.get("commonName") or "London Traffic Cam").strip()
+        lat, lon = _parse_gps(place.get("lat"), place.get("lon"))
         entry = _entry(
             f"pub-tfl-{cam_id}",
             f"London — {common_name}",
@@ -4602,6 +4964,8 @@ def _fetch_tfl_london() -> list[dict[str, Any]]:
                 else f"uk england london jamcam traffic {common_name}"
             ),
             curated=False,
+            latitude=lat,
+            longitude=lon,
         )
         if has_video:
             video_results.append(entry)
@@ -4632,6 +4996,10 @@ def _fetch_iceland_vegagerdin() -> list[dict[str, Any]]:
         road = str(row.get("Vegheiti") or "").strip()
         cam_slug = re.sub(r"[^a-z0-9]+", "-", _normalize_text(f"{place}-{row.get('Maelist_nr', '')}")).strip("-")
         title = f"{place} — {desc}" if desc and desc.lower() != place.lower() else place
+        lat, lon = _parse_gps(
+            row.get("Breidd") if row.get("Breidd") is not None else (row.get("lat") if row.get("lat") is not None else row.get("latitude")),
+            row.get("Lengd") if row.get("Lengd") is not None else (row.get("lon") if row.get("lon") is not None else row.get("longitude")),
+        )
         results.append(
             _entry(
                 f"pub-is-{cam_slug}",
@@ -4645,6 +5013,8 @@ def _fetch_iceland_vegagerdin() -> list[dict[str, Any]]:
                 attribution="Public open-data road weathercam (Vegagerðin)",
                 tags=f"iceland island nordic traffic {road} {desc}",
                 curated=False,
+                latitude=lat,
+                longitude=lon,
             )
         )
     return results
@@ -4671,6 +5041,7 @@ def _fetch_euskadi_es() -> list[dict[str, Any]]:
         road = str(item.get("road") or "").strip()
         area = str(item.get("address") or "Bilbao").strip()
         title = f"{area} — {road} {name}".strip() if road else f"{area} — {name}"
+        lat, lon = _parse_gps(item.get("latitude"), item.get("longitude"))
         results.append(
             _entry(
                 f"pub-es-euskadi-{cid}",
@@ -4684,6 +5055,8 @@ def _fetch_euskadi_es() -> list[dict[str, Any]]:
                 attribution="Official public traffic camera (Open Data Euskadi)",
                 tags=f"spain espana basque country bilbao san sebastian traffic {road} {name}",
                 curated=False,
+                latitude=lat,
+                longitude=lon,
             )
         )
     return results
@@ -4711,6 +5084,10 @@ def _fetch_eismoinfo_lt() -> list[dict[str, Any]]:
         road = str(item.get("roadNr") or item.get("roadName") or "").strip()
         city = name.split(",")[0].split("(")[0].strip() or "Lithuania"
         title = f"{city} — {road} {name}".strip() if road and road not in name else name
+        lat, lon = _parse_gps(
+            item.get("lat") if item.get("lat") is not None else item.get("latitude"),
+            item.get("lng") if item.get("lng") is not None else (item.get("lon") if item.get("lon") is not None else item.get("longitude")),
+        )
         results.append(
             _entry(
                 f"pub-lt-eismo-{cid}",
@@ -4724,6 +5101,8 @@ def _fetch_eismoinfo_lt() -> list[dict[str, Any]]:
                 attribution="Official public traffic camera (Via Lietuva Eismoinfo)",
                 tags=f"lithuania lietuva baltic highway traffic {road} {item.get('roadName', '')}",
                 curated=False,
+                latitude=lat,
+                longitude=lon,
             )
         )
     return results
@@ -4738,6 +5117,12 @@ def _fetch_cita_lu() -> list[dict[str, Any]]:
         cid, block = m.group(1), m.group(2)
         nm = re.search(r"<name>([^<]+)</name>", block)
         label = nm.group(1).strip() if nm else f"Motorway Camera {cid}"
+        cm = re.search(r"<coordinates>\s*([^<]+?)\s*</coordinates>", block)
+        lat, lon = (None, None)
+        if cm:
+            parts = [p.strip() for p in cm.group(1).split(",")]
+            if len(parts) >= 2:
+                lat, lon = _parse_gps(parts[1], parts[0])
         img_url = f"https://www.cita.lu/info_trafic/cameras/images/cccam_{cid}.jpg"
         results.append(
             _entry(
@@ -4752,6 +5137,8 @@ def _fetch_cita_lu() -> list[dict[str, Any]]:
                 attribution="Official public traffic camera (CITA Luxembourg)",
                 tags=f"luxembourg luxemburg motorway highway traffic {label}",
                 curated=False,
+                latitude=lat,
+                longitude=lon,
             )
         )
     return results
@@ -4773,6 +5160,10 @@ def _fetch_opendatahub_a22_it() -> list[dict[str, Any]]:
             continue
         cid = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(item.get("Id") or len(results))).strip("-").lower()
         name = str(item.get("Shortname") or "A22 Brenner Motorway").strip()
+        lat, lon = _parse_gps(item.get("Latitude"), item.get("Longitude"))
+        if lat is None and isinstance(item.get("GpsInfo"), list) and item["GpsInfo"]:
+            g0 = item["GpsInfo"][0] if isinstance(item["GpsInfo"][0], dict) else {}
+            lat, lon = _parse_gps(g0.get("Latitude"), g0.get("Longitude"))
         results.append(
             _entry(
                 f"pub-it-a22-{cid}",
@@ -4786,6 +5177,8 @@ def _fetch_opendatahub_a22_it() -> list[dict[str, Any]]:
                 attribution="Official public traffic camera (Autostrada del Brennero A22)",
                 tags=f"italy italia brenner brennero south tyrol motorway traffic {name}",
                 curated=False,
+                latitude=lat,
+                longitude=lon,
             )
         )
     return results
@@ -4824,6 +5217,7 @@ def _fetch_caltrans_district(dist: str, url: str) -> list[dict[str, Any]]:
             continue
         city = str(loc.get("nearbyPlace") or default_city).strip()
         loc_name = str(loc.get("locationName") or "Highway Cam").strip()
+        lat, lon = _parse_gps(loc.get("latitude"), loc.get("longitude"))
         idx = str(cctv.get("index") or (len(hls_out) + len(snap_out)))
         entry = _entry(
             f"pub-ca-{dist.lower()}-{idx}",
@@ -4847,6 +5241,8 @@ def _fetch_caltrans_district(dist: str, url: str) -> list[dict[str, Any]]:
                 else f"california usa traffic highway {dist} {loc.get('county', '')} {loc.get('route', '')}"
             ),
             curated=False,
+            latitude=lat,
+            longitude=lon,
         )
         if use_hls:
             if len(hls_out) < 220:
@@ -4903,6 +5299,9 @@ def _fetch_austin_tx() -> list[dict[str, Any]]:
         if not cid or not img_url.startswith("https://"):
             continue
         loc_name = re.sub(r"\s+", " ", str(row.get("location_name") or f"Austin Cam #{cid}")).strip().title()
+        lat, lon = _extract_geojson_coords(row.get("location"))
+        if lat is None:
+            lat, lon = _parse_gps(row.get("latitude"), row.get("longitude"))
         results.append(
             _entry(
                 f"pub-us-atx-{cid}",
@@ -4916,6 +5315,8 @@ def _fetch_austin_tx() -> list[dict[str, Any]]:
                 attribution="Official public traffic camera (City of Austin Open Data)",
                 tags=f"texas tx austin usa traffic roadway {loc_name}",
                 curated=False,
+                latitude=lat,
+                longitude=lon,
             )
         )
     return results
@@ -4930,6 +5331,10 @@ def _fetch_seattle_sdot() -> list[dict[str, Any]]:
     features = data.get("Features", []) if isinstance(data, dict) else []
     results: list[dict[str, Any]] = []
     for feat in features:
+        pt = feat.get("PointCoordinate")
+        feat_lat, feat_lon = (
+            _parse_gps(pt[0], pt[1]) if isinstance(pt, (list, tuple)) and len(pt) >= 2 else (None, None)
+        )
         for cam in (feat.get("Cameras") or []):
             if not isinstance(cam, dict):
                 continue
@@ -4958,6 +5363,8 @@ def _fetch_seattle_sdot() -> list[dict[str, Any]]:
                     attribution="Official public traffic camera (Seattle DOT)",
                     tags=f"washington wa seattle usa traffic {desc}",
                     curated=False,
+                    latitude=feat_lat,
+                    longitude=feat_lon,
                 )
             )
     return results
@@ -4979,6 +5386,11 @@ def _fetch_wsdot_wa() -> list[dict[str, Any]]:
             continue
         title = str(attrs.get("CameraTitle") or f"WSDOT Cam {cid}").strip()
         city = "Seattle" if any(k in title.lower() for k in ("seattle", "i-5", "i-90", "sr 520", "bellevue", "tacoma")) else "Washington"
+        lat, lon = _parse_gps(attrs.get("Latitude"), attrs.get("Longitude"))
+        if lat is None:
+            geom = feat.get("geometry") or {}
+            if isinstance(geom, dict):
+                lat, lon = _parse_gps(geom.get("y"), geom.get("x"))
         results.append(
             _entry(
                 f"pub-us-wsdot-{cid}",
@@ -4992,6 +5404,8 @@ def _fetch_wsdot_wa() -> list[dict[str, Any]]:
                 attribution="Official public traffic camera (WSDOT)",
                 tags=f"washington wa seattle pacific northwest highway traffic {title}",
                 curated=False,
+                latitude=lat,
+                longitude=lon,
             )
         )
     return results
@@ -5003,7 +5417,7 @@ def _fetch_iowa_dot() -> list[dict[str, Any]]:
         "https://services.arcgis.com/8lRhdTsQyJpO52F1/arcgis/rest/services/"
         "Traffic_Cameras_View/FeatureServer/0/query"
         "?where=1%3D1&outFields=device_id,Desc_,REGION,Route,ImageURL,VideoURL"
-        "&resultRecordCount=400&f=json"
+        "&outSR=4326&resultRecordCount=400&f=json"
     )
     data = _http_get_json(url, timeout=_API_TIMEOUT_SECONDS)
     feats = data.get("features", []) if isinstance(data, dict) else []
@@ -5020,6 +5434,10 @@ def _fetch_iowa_dot() -> list[dict[str, Any]]:
             continue
         city = str(a.get("REGION") or "Iowa").strip()
         desc = str(a.get("Desc_") or a.get("Route") or f"Iowa Cam {cid}").strip()
+        geom = feat.get("geometry") or {}
+        lat, lon = _parse_gps(geom.get("y") if isinstance(geom, dict) else None, geom.get("x") if isinstance(geom, dict) else None)
+        if lat is None:
+            lat, lon = _parse_gps(a.get("latitude") or a.get("Latitude"), a.get("longitude") or a.get("Longitude"))
         entry = _entry(
             f"pub-us-ia-{cid.lower()}",
             f"{city} — {desc}",
@@ -5042,6 +5460,8 @@ def _fetch_iowa_dot() -> list[dict[str, Any]]:
                 else f"iowa ia usa midwest highway traffic {a.get('Route', '')} {desc}"
             ),
             curated=False,
+            latitude=lat,
+            longitude=lon,
         )
         if use_hls:
             hls_results.append(entry)
@@ -5069,6 +5489,10 @@ def _fetch_deldot_de() -> list[dict[str, Any]]:
         title = str(cam.get("title") or f"DelDOT Cam {cid}").strip()
         county = str(cam.get("county") or "Wilmington").strip()
         city = "Wilmington" if county.lower() in ("new castle", "ncc", "") else county
+        lat, lon = _parse_gps(
+            cam.get("lat") if cam.get("lat") is not None else cam.get("latitude"),
+            cam.get("lon") if cam.get("lon") is not None else cam.get("longitude"),
+        )
         results.append(
             _entry(
                 f"pub-us-de-{cid.lower()}",
@@ -5084,6 +5508,8 @@ def _fetch_deldot_de() -> list[dict[str, Any]]:
                 attribution="Official public live HLS traffic camera (DelDOT)",
                 tags=f"delaware de wilmington i95 usa hls live video traffic {county} {title}",
                 curated=False,
+                latitude=lat,
+                longitude=lon,
             )
         )
     return results
@@ -5183,6 +5609,14 @@ def _fetch_ibi_511(
             location = ""
         desc = location or roadway or f"Traffic Cam {cid}"
         title = f"{city} — {roadway} {desc}" if roadway and roadway.lower() not in desc.lower() else f"{city} — {desc}"
+        lat, lon = _parse_gps(
+            row.get("latitude") if row.get("latitude") is not None else row.get("lat"),
+            row.get("longitude") if row.get("longitude") is not None else (row.get("lon") if row.get("lon") is not None else row.get("lng")),
+        )
+        if lat is None and isinstance(row.get("latLng"), dict):
+            geog = row["latLng"].get("geography")
+            if isinstance(geog, dict):
+                lat, lon = _extract_wkt_point(geog.get("wellKnownText"))
         entry = _entry(
             f"{prefix}-{cid}",
             title,
@@ -5205,6 +5639,8 @@ def _fetch_ibi_511(
                 else f"{state_tags} traffic highway {roadway} {row.get('county', '')} {row.get('area', '')}"
             ),
             curated=False,
+            latitude=lat,
+            longitude=lon,
         )
         if use_hls:
             hls_results.append(entry)
@@ -5301,6 +5737,9 @@ def _fetch_drivebc_ca() -> list[dict[str, Any]]:
         city = "Vancouver" if "lower mainland" in region_name.lower() else region_name
         name = str(item.get("name") or f"BC Highway Cam {cid}").strip()
         hwy = str(item.get("highway_display") or "").strip()
+        lat, lon = _extract_geojson_coords(item.get("location"))
+        if lat is None:
+            lat, lon = _parse_gps(item.get("latitude"), item.get("longitude"))
         results.append(
             _entry(
                 f"pub-ca-bc-{cid}",
@@ -5314,6 +5753,8 @@ def _fetch_drivebc_ca() -> list[dict[str, Any]]:
                 attribution="Official public highway camera (DriveBC)",
                 tags=f"canada british columbia bc vancouver highway traffic {region_name} {hwy}",
                 curated=False,
+                latitude=lat,
+                longitude=lon,
             )
         )
     return results
@@ -5338,6 +5779,9 @@ def _fetch_calgary_open_ca() -> list[dict[str, Any]]:
         loc = str(row.get("camera_location") or f"Calgary Cam {idx}").strip()
         quad = str(row.get("quadrant") or "").strip()
         slug = re.sub(r"[^a-z0-9]+", "-", img_url.rsplit("/", 1)[-1].lower()).strip("-") or str(idx)
+        lat, lon = _extract_geojson_coords(row.get("point"))
+        if lat is None:
+            lat, lon = _parse_gps(row.get("latitude"), row.get("longitude"))
         results.append(
             _entry(
                 f"pub-ca-yyc-{slug}",
@@ -5351,6 +5795,8 @@ def _fetch_calgary_open_ca() -> list[dict[str, Any]]:
                 attribution="Official public traffic camera (City of Calgary Open Data)",
                 tags=f"canada alberta calgary traffic {quad} {loc}",
                 curated=False,
+                latitude=lat,
+                longitude=lon,
             )
         )
     return results
@@ -5374,6 +5820,10 @@ def _fetch_hk_td() -> list[dict[str, Any]]:
         desc = (img_el.findtext("description") or f"Traffic Camera {key}").strip()
         district = (img_el.findtext("district") or "").strip()
         hk_region = (img_el.findtext("region") or "").strip()
+        lat, lon = _parse_gps(
+            img_el.findtext("latitude") or img_el.findtext("wgs84_lat"),
+            img_el.findtext("longitude") or img_el.findtext("wgs84_lng"),
+        )
         results.append(
             _entry(
                 f"pub-hk-td-{key.lower()}",
@@ -5387,6 +5837,8 @@ def _fetch_hk_td() -> list[dict[str, Any]]:
                 attribution="Official public traffic camera (HKSAR Transport Dept)",
                 tags=f"hong kong hk china asia traffic {hk_region} {district} {key}",
                 curated=False,
+                latitude=lat,
+                longitude=lon,
             )
         )
     return results
@@ -5408,6 +5860,8 @@ def _fetch_singapore_lta() -> list[dict[str, Any]]:
         cam_id = str(cam.get("camera_id") or "").strip()
         if not img_url.startswith("https://") or not cam_id:
             continue
+        sg_loc = cam.get("location") if isinstance(cam.get("location"), dict) else {}
+        lat, lon = _parse_gps(sg_loc.get("latitude"), sg_loc.get("longitude"))
         results.append(
             _entry(
                 f"pub-sg-{cam_id}",
@@ -5421,6 +5875,8 @@ def _fetch_singapore_lta() -> list[dict[str, Any]]:
                 attribution="Public open-data traffic camera (Singapore LTA)",
                 tags=f"singapore asia expressway traffic lta {cam_id}",
                 curated=False,
+                latitude=lat,
+                longitude=lon,
             )
         )
     return results
@@ -5444,6 +5900,7 @@ def _fetch_au_nsw_livetraffic() -> list[dict[str, Any]]:
         nsw_reg = str(props.get("region") or "Sydney").strip()
         city = "Sydney" if "syd" in nsw_reg.lower() else nsw_reg
         view = str(props.get("view") or "").strip()
+        lat, lon = _extract_geojson_coords(feat.get("geometry"))
         results.append(
             _entry(
                 f"pub-au-nsw-{cid}",
@@ -5457,6 +5914,8 @@ def _fetch_au_nsw_livetraffic() -> list[dict[str, Any]]:
                 attribution="Official public traffic camera (Transport for NSW)",
                 tags=f"australia nsw sydney oceania traffic {nsw_reg} {view}",
                 curated=False,
+                latitude=lat,
+                longitude=lon,
             )
         )
     return results
@@ -5489,6 +5948,10 @@ def _fetch_nz_nzta() -> list[dict[str, Any]]:
         desc = (cam_el.findtext("description") or "").strip()
         region_hint = (cam_el.findtext("region") or "").strip()
         city = region_hint or ("Auckland" if "auckland" in desc.lower() else ("Wellington" if "wellington" in desc.lower() else "New Zealand"))
+        lat, lon = _parse_gps(
+            cam_el.findtext("lat") or cam_el.findtext("latitude"),
+            cam_el.findtext("lon") or cam_el.findtext("longitude"),
+        )
         results.append(
             _entry(
                 f"pub-nz-nzta-{cid}",
@@ -5502,6 +5965,8 @@ def _fetch_nz_nzta() -> list[dict[str, Any]]:
                 attribution="Official public traffic camera (Waka Kotahi NZTA)",
                 tags=f"new zealand nz oceania highway traffic {hwy} {desc}",
                 curated=False,
+                latitude=lat,
+                longitude=lon,
             )
         )
     return results
@@ -5547,6 +6012,7 @@ def _fetch_za_sanral_itraffic() -> list[dict[str, Any]]:
             except (TypeError, ValueError):
                 pass
         city = _za_city_from_coords(lat, lon)
+        parsed_lat, parsed_lon = _parse_gps(lat, lon)
         img_url = f"https://www.i-traffic.co.za/map/Cctv/{item_id}"
         slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", item_id).strip("-").lower()
         results.append(
@@ -5562,6 +6028,8 @@ def _fetch_za_sanral_itraffic() -> list[dict[str, Any]]:
                 attribution="Official public highway camera (SANRAL i-TRAFFIC)",
                 tags=f"south africa africa highway traffic sanral {city}",
                 curated=False,
+                latitude=parsed_lat,
+                longitude=parsed_lon,
             )
         )
     return results
@@ -5631,6 +6099,7 @@ def _fetch_windy_v3(query: str = "") -> list[dict[str, Any]]:
         cc = str(loc.get("country_code") or loc.get("countryCode") or "").strip()
         continent = str(loc.get("continent_code") or loc.get("continentCode") or "").strip()
         title = str(wc.get("title") or f"{city} Webcam").strip()
+        lat, lon = _parse_gps(loc.get("latitude"), loc.get("longitude"))
         results.append(
             _entry(
                 f"pub-windy-{wid}",
@@ -5644,6 +6113,8 @@ def _fetch_windy_v3(query: str = "") -> list[dict[str, Any]]:
                 attribution="Public webcam via Windy Webcams API v3",
                 tags=f"{loc.get('region', '')} {cc}",
                 curated=False,
+                latitude=lat,
+                longitude=lon,
             )
         )
     return results
