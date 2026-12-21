@@ -47,6 +47,9 @@ import server  # noqa: E402
 import storage  # noqa: E402
 import traffic_analytics  # noqa: E402
 
+# External files the page would load by itself. Plain <a> links are fine: they load only when clicked.
+_EXTERNAL_RESOURCE_RE = r'''(?i)\bsrc\s*=\s*["']https?://|<(?!a\s)[a-z][^>]*\bhref\s*=\s*["']https?://'''
+
 _GUARDED_OPTIONAL_AI_IMPORTS: dict[str, frozenset[str]] = {
     "traffic_analytics.py": frozenset({"onnxruntime", "numpy", "PIL", "ultralytics"}),
 }
@@ -1448,6 +1451,21 @@ class TestPermissionLifecycleAndPublicCams(unittest.TestCase):
 class TestSyntaxChecks(unittest.TestCase):
     """Syntax, HTML/JS ID alignment, and zero-CDN verification for cam-dashboard."""
 
+    def test_external_resource_guard_allows_only_plain_links(self) -> None:
+        for tag in (
+            '<script src="https://cdn.example.com/x.js"></script>',
+            '<link rel="stylesheet" href="https://cdn.example.com/x.css">',
+            '<img alt="" src="http://example.com/x.png">',
+        ):
+            self.assertRegex(tag, _EXTERNAL_RESOURCE_RE)
+        self.assertNotRegex('<a href="https://github.com/filmfer/cam-dashboard">Source code</a>', _EXTERNAL_RESOURCE_RE)
+
+    def test_dashboard_links_to_source_code_and_license(self) -> None:
+        html = (CAM_DASHBOARD_DIR / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('href="https://github.com/filmfer/cam-dashboard"', html)
+        self.assertIn('href="https://github.com/filmfer/cam-dashboard/blob/main/LICENSE"', html)
+        self.assertTrue((CAM_DASHBOARD_DIR / "LICENSE").is_file())
+
     def test_python_compile_all_modules(self) -> None:
         py_files = sorted(CAM_DASHBOARD_DIR.glob("*.py")) + sorted((CAM_DASHBOARD_DIR / "tests").glob("*.py"))
         self.assertGreaterEqual(len(py_files), 7)
@@ -1522,7 +1540,7 @@ class TestSyntaxChecks(unittest.TestCase):
         self.assertIn('data-filter="permission_required"', html)
 
         # Zero external CDN dependencies in HTML/CSS
-        self.assertNotRegex(html, r'(?:src|href)\s*=\s*["\']https?://')
+        self.assertNotRegex(html, _EXTERNAL_RESOURCE_RE)
         self.assertNotRegex(css, r"@import\s+|https?://")
 
         # Dynamic public camera stream_type must NOT be interpolated into innerHTML
@@ -2562,7 +2580,7 @@ class TestMobileDevicesDiscoveryAndUI(unittest.TestCase):
         self.assertEqual(sorted(js_qs - html_ids), [])
 
         # Zero external CDN deps
-        self.assertNotRegex(html, r'(?:src|href)\s*=\s*["\']https?://')
+        self.assertNotRegex(html, _EXTERNAL_RESOURCE_RE)
         self.assertNotRegex(css, r"@import\s+|https?://")
 
         # Verify renderMobileDevices uses .textContent and NEVER innerHTML/outerHTML/insertAdjacentHTML
@@ -3004,7 +3022,7 @@ class TestVercelCloudModeAndSSRF(unittest.TestCase):
         self.assertTrue(required_cloud_ids.issubset(js_qs), f"Missing Cloud JS qs() IDs: {required_cloud_ids - js_qs}")
         self.assertEqual(sorted(js_qs - html_ids), [])
         self.assertIn("camguard_cloud_cameras_v1", js)
-        self.assertNotRegex(html, r'(?:src|href)\s*=\s*["\']https?://')
+        self.assertNotRegex(html, _EXTERNAL_RESOURCE_RE)
         self.assertNotRegex(css, r"@import\s+|https?://")
         self.assertNotRegex(js, r"https?://(?:cdn|unpkg|cdnjs|jsdelivr)")
 
@@ -4736,7 +4754,7 @@ console.log(JSON.stringify(out));
             self.assertIn(f'"{cls_name}"', tc_js)
 
         # 5. Zero external CDN URLs across all static/* files
-        self.assertNotRegex(html, r'(?:src|href)\s*=\s*["\']https?://')
+        self.assertNotRegex(html, _EXTERNAL_RESOURCE_RE)
         self.assertNotRegex(css, r"@import\s+|https?://")
         self.assertNotRegex(app_js, r"https?://(?:cdn|unpkg|cdnjs|jsdelivr|fonts\.googleapis)")
         self.assertNotRegex(tc_js, r"https?://")
