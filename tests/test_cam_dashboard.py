@@ -1478,6 +1478,7 @@ class TestSyntaxChecks(unittest.TestCase):
         bundled.append(CAM_DASHBOARD_DIR / "static" / "hls.min.js")
         for path in bundled:
             self.assertIn(path.relative_to(CAM_DASHBOARD_DIR).as_posix(), notices)
+        self.assertIn("regenerator-runtime", notices)  # bundled inside hls.min.js
 
     def test_python_compile_all_modules(self) -> None:
         py_files = sorted(CAM_DASHBOARD_DIR.glob("*.py")) + sorted((CAM_DASHBOARD_DIR / "tests").glob("*.py"))
