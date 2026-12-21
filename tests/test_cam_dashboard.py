@@ -38,6 +38,7 @@ if str(CAM_DASHBOARD_DIR) not in sys.path:
 
 import analytics_storage  # noqa: E402
 import camera_manager  # noqa: E402
+import file_utils  # noqa: E402
 import oui_vendors  # noqa: E402
 import public_cameras  # noqa: E402
 import public_catalog_engine  # noqa: E402
@@ -321,6 +322,33 @@ class TestOUIAndScanner(unittest.TestCase):
         self.assertNotIn("192.168.1.2", arp_map)
         self.assertEqual(arp_map["192.168.1.50"], "EC:71:DB:0A:0B:0C")
 
+    def test_windows_arp_table_parsing(self) -> None:
+        arp_map = scanner.parse_arp_table(
+            "Interface: 192.168.1.10 --- 0x11\n"
+            "  Internet Address      Physical Address      Type\n"
+            "  192.168.1.50          ec-71-db-0a-0b-0c     dynamic\n"
+            "  192.168.1.255         ff-ff-ff-ff-ff-ff     static\n"
+        )
+        self.assertEqual(arp_map, {"192.168.1.50": "EC:71:DB:0A:0B:0C"})
+
+    def test_windows_ping_requires_a_real_reply(self) -> None:
+        replies = {
+            b"Reply from 192.168.1.50: bytes=32 time<1ms TTL=64": True,
+            b"Reply from 192.168.1.10: Destination host unreachable.": False,
+        }
+        for output, expected in replies.items():
+            done = subprocess.CompletedProcess([], 0, stdout=output)
+            with (
+                mock.patch.object(scanner.sys, "platform", "win32"),
+                mock.patch.object(scanner.subprocess, "run", return_value=done) as run,
+            ):
+                self.assertIs(scanner._ping_host("192.168.1.50"), expected)
+            self.assertEqual(run.call_args.args[0][:3], ["ping", "-n", "1"])
+
+    def test_socket_budget_without_resource_module(self) -> None:
+        with mock.patch.object(scanner, "resource", None):
+            self.assertEqual(scanner._safe_socket_budget(), 64)
+
     def test_rtsp_and_http_probes_are_non_intrusive(self) -> None:
         received_rtsp: list[str] = []
 
@@ -401,6 +429,34 @@ class TestOUIAndScanner(unittest.TestCase):
 
 class TestStorageAndSecurity(unittest.TestCase):
     """Tests for storage.py persistence, 0700/0600 permissions, redaction, and security rules."""
+
+    def _run_replace(self, os_name: str, failures: int) -> tuple[int, Exception | None]:
+        """Run `replace_with_retry` with `failures` simulated locks; return (attempts, error)."""
+        effects = [PermissionError("locked")] * failures + [None]
+        error: Exception | None = None
+        with (
+            mock.patch.object(file_utils.os, "name", os_name),
+            mock.patch.object(file_utils.os, "replace", side_effect=effects) as replace,
+            mock.patch.object(file_utils.time, "sleep"),
+        ):
+            try:
+                file_utils.replace_with_retry("src", "dst")
+            except PermissionError as exc:
+                error = exc
+        return replace.call_count, error
+
+    def test_replace_retries_brief_windows_locks(self) -> None:
+        self.assertEqual(self._run_replace("nt", 2), (3, None))
+
+    def test_replace_gives_up_on_permanent_windows_lock(self) -> None:
+        attempts, error = self._run_replace("nt", 50)
+        self.assertEqual(attempts, len(file_utils.WINDOWS_REPLACE_RETRY_DELAYS) + 1)
+        self.assertIsInstance(error, PermissionError)
+
+    def test_replace_does_not_retry_on_posix(self) -> None:
+        attempts, error = self._run_replace("posix", 1)
+        self.assertEqual(attempts, 1)
+        self.assertIsInstance(error, PermissionError)
 
     def test_permissions_persistence_and_redaction(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2907,6 +2963,7 @@ class TestVercelCloudModeAndSSRF(unittest.TestCase):
         include_files = str(fn_cfg.get("includeFiles", ""))
         self.assertIn("public_cameras.py", include_files)
         self.assertIn("public_catalog_engine.py", include_files)
+        self.assertIn("file_utils.py", include_files)
         self.assertIn("static/**", include_files)
         self.assertNotIn("public/models", include_files, "vercel.json must NOT bundle public/models/** into api/index.py")
         self.assertNotIn("models/**", include_files, "vercel.json must NOT bundle models/** into api/index.py")

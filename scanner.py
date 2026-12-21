@@ -23,7 +23,6 @@ import http.client
 import ipaddress
 import os
 import re
-import resource
 import selectors
 import shutil
 import socket
@@ -35,6 +34,11 @@ import urllib.parse
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
+
+try:
+    import resource
+except ImportError:  # Unix-only module; not available on Windows
+    resource = None  # type: ignore[assignment]
 
 try:
     from . import oui_vendors
@@ -168,6 +172,9 @@ _ARP_LINE_RE = re.compile(
 _LINUX_ARP_LINE_RE = re.compile(
     r"^(\d{1,3}(?:\.\d{1,3}){3})\s+\S+\s+\S+\s+([0-9a-fA-F:]{11,17})",
 )
+_WINDOWS_ARP_LINE_RE = re.compile(
+    r"^(\d{1,3}(?:\.\d{1,3}){3})\s+((?:[0-9a-fA-F]{2}-){5}[0-9a-fA-F]{2})\s+\S+",
+)
 
 
 @dataclass
@@ -214,6 +221,8 @@ def _utc_now_iso() -> str:
 
 def _safe_socket_budget() -> int:
     """Return a safe concurrent socket count respecting OS RLIMIT_NOFILE."""
+    if resource is None:
+        return 64
     try:
         soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
         if soft <= 0 or soft > 65536:
@@ -1180,7 +1189,7 @@ def discover_mdns(timeout: float = 2.0) -> dict[str, dict]:
 # ---------------------------------------------------------------------------
 
 def parse_arp_table(arp_output: str) -> dict[str, str]:
-    """Parse macOS/Linux `arp -an` output into `{ip: normalized_mac}`."""
+    """Parse macOS/Linux `arp -an` or Windows `arp -a` output into `{ip: normalized_mac}`."""
     mapping: dict[str, str] = {}
     for line in arp_output.splitlines():
         m = _ARP_LINE_RE.search(line)
@@ -1195,6 +1204,14 @@ def parse_arp_table(arp_output: str) -> dict[str, str]:
             ip, raw_mac = m2.group(1), m2.group(2)
             mac = oui_vendors.normalize_mac(raw_mac)
             if mac:
+                mapping[ip] = mac
+            continue
+        m3 = _WINDOWS_ARP_LINE_RE.match(line.strip())
+        if m3:
+            ip, raw_mac = m3.group(1), m3.group(2)
+            mac = oui_vendors.normalize_mac(raw_mac)
+            # Windows also lists the subnet broadcast address, which is not a device
+            if mac and mac != "FF:FF:FF:FF:FF:FF":
                 mapping[ip] = mac
     return mapping
 
@@ -1213,9 +1230,10 @@ def read_arp_table() -> dict[str, str]:
     if arp_bin:
         try:
             out = subprocess.check_output(
-                [arp_bin, "-an"],
+                [arp_bin, "-a" if sys.platform == "win32" else "-an"],
                 stderr=subprocess.DEVNULL,
                 text=True,
+                errors="replace",
                 timeout=2.0,
             )
             mapping.update(parse_arp_table(out))
@@ -1226,6 +1244,19 @@ def read_arp_table() -> dict[str, str]:
 
 def _ping_host(ip: str, timeout_ms: int = 250) -> bool:
     """Send a single ICMP echo request to `ip` (populates OS ARP cache on LAN)."""
+    if sys.platform == "win32":
+        # Windows ping also exits 0 for "host unreachable"; only a real reply contains "TTL=".
+        try:
+            out = subprocess.run(
+                ["ping", "-n", "1", "-w", str(timeout_ms), ip],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout_ms / 1000.0 + 2.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return b"TTL=" in out.upper()
     if sys.platform == "darwin":
         cmd = ["ping", "-c", "1", "-t", "1", "-W", str(timeout_ms), ip]
     else:
