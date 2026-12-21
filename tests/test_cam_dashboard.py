@@ -48,7 +48,10 @@ import storage  # noqa: E402
 import traffic_analytics  # noqa: E402
 
 # External files the page would load by itself. Plain <a> links are fine: they load only when clicked.
-_EXTERNAL_RESOURCE_RE = r'''(?i)\bsrc\s*=\s*["']https?://|<(?!a\s)[a-z][^>]*\bhref\s*=\s*["']https?://'''
+# Quotes are optional in HTML, and "//host" also points to another site.
+_EXTERNAL_RESOURCE_RE = (
+    r'''(?i)\bsrc\s*=\s*["']?\s*(?:https?:)?//|<(?!a\s)[a-z][^>]*\bhref\s*=\s*["']?\s*(?:https?:)?//'''
+)
 
 _GUARDED_OPTIONAL_AI_IMPORTS: dict[str, frozenset[str]] = {
     "traffic_analytics.py": frozenset({"onnxruntime", "numpy", "PIL", "ultralytics"}),
@@ -1456,6 +1459,9 @@ class TestSyntaxChecks(unittest.TestCase):
             '<script src="https://cdn.example.com/x.js"></script>',
             '<link rel="stylesheet" href="https://cdn.example.com/x.css">',
             '<img alt="" src="http://example.com/x.png">',
+            "<script src=https://cdn.example.com/x.js></script>",
+            "<link rel=stylesheet href=https://cdn.example.com/x.css>",
+            '<script src="//cdn.example.com/x.js"></script>',
         ):
             self.assertRegex(tag, _EXTERNAL_RESOURCE_RE)
         self.assertNotRegex('<a href="https://github.com/filmfer/cam-dashboard">Source code</a>', _EXTERNAL_RESOURCE_RE)
@@ -1465,6 +1471,13 @@ class TestSyntaxChecks(unittest.TestCase):
         self.assertIn('href="https://github.com/filmfer/cam-dashboard"', html)
         self.assertIn('href="https://github.com/filmfer/cam-dashboard/blob/main/LICENSE"', html)
         self.assertTrue((CAM_DASHBOARD_DIR / "LICENSE").is_file())
+
+    def test_third_party_notices_cover_bundled_files(self) -> None:
+        notices = (CAM_DASHBOARD_DIR / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8")
+        bundled = [p for p in (CAM_DASHBOARD_DIR / "public" / "models").iterdir() if p.is_file()]
+        bundled.append(CAM_DASHBOARD_DIR / "static" / "hls.min.js")
+        for path in bundled:
+            self.assertIn(path.relative_to(CAM_DASHBOARD_DIR).as_posix(), notices)
 
     def test_python_compile_all_modules(self) -> None:
         py_files = sorted(CAM_DASHBOARD_DIR.glob("*.py")) + sorted((CAM_DASHBOARD_DIR / "tests").glob("*.py"))
