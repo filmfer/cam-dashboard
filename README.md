@@ -11,6 +11,7 @@
 ![Core dependencies: none](https://img.shields.io/badge/core_dependencies-none-22c55e)
 ![YOLOv8n](https://img.shields.io/badge/AI-YOLOv8n-a855f7)
 ![Vercel](https://img.shields.io/badge/Vercel-ready-000000?logo=vercel)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 
 <img src="docs/images/dashboard.jpg" alt="CamGuard dashboard: a 3 by 3 wall of live traffic, city and space cameras" width="100%">
 
@@ -304,6 +305,20 @@ Network scanning returns `501`, because it only works in Local Mode.
 
 > [!IMPORTANT]
 > Only scan networks and connect to cameras that you own or have permission to use, and follow your local privacy rules when counting people.
+
+---
+
+## 📄 License
+
+Copyright © 2026 J. Filipe Fernandes. CamGuard NVR is free software under the [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0).
+
+You can use, change and share it. If you distribute it, or let people use a modified version over a network, you must offer them its source code under the same license.
+
+| Included component | License |
+|---|---|
+| [YOLOv8n model](https://github.com/ultralytics/ultralytics) by Ultralytics | AGPL-3.0 |
+| [ONNX Runtime Web](https://github.com/microsoft/onnxruntime) by Microsoft | MIT |
+| [hls.js](https://github.com/video-dev/hls.js) | Apache-2.0 |
 
 ---
 
