@@ -320,6 +320,11 @@ You can use, change and share it. If you distribute it, or let people use a modi
 | [ONNX Runtime Web](https://github.com/microsoft/onnxruntime) by Microsoft | MIT |
 | [hls.js](https://github.com/video-dev/hls.js) | Apache-2.0 |
 
+Their license texts are in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
+
+> [!NOTE]
+> **Publishing your own modified version?** Change the **Source code** and license links in the footer of `static/index.html` so they point to your code.
+
 ---
 
 ## 👤 Author
