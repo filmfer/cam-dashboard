@@ -21,6 +21,8 @@ from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
+from file_utils import replace_with_retry
+
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DATA_FILE = BASE_DIR / "data" / "cameras.json"
 
@@ -790,7 +792,7 @@ class CameraStorage:
                 fh.flush()
                 os.fsync(fh.fileno())
             os.chmod(tmp_path, 0o600)
-            os.replace(tmp_path, self.data_file)
+            replace_with_retry(tmp_path, self.data_file)
             os.chmod(self.data_file, 0o600)
         except Exception:
             try:

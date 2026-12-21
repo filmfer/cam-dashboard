@@ -31,6 +31,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from file_utils import replace_with_retry
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -545,7 +547,7 @@ class PublicCatalogEngine:
                 os.chmod(tmp_path, 0o600)
             except OSError:
                 pass
-            os.replace(tmp_path, target_file)
+            replace_with_retry(tmp_path, target_file)
             try:
                 os.chmod(target_file, 0o600)
             except OSError:
