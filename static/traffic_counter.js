@@ -709,6 +709,11 @@
 
         for (let di = 0; di < detList.length; di += 1) {
           const det = detList[di];
+          const detCls = normalizeClass(det.obj_class);
+          const detGroup = CLASS_META[detCls] ? CLASS_META[detCls].group : "vehicles";
+          // A person track must never take over a vehicle detection, or the reverse. Motion shapes
+          // are exempt: their class is only a guess from box geometry and speed.
+          if (detGroup !== trGroup && !(isMotionShape && !det.fromModel)) continue;
           const cx = (det.bbox[0] + det.bbox[2]) * 0.5;
           const cy = (det.bbox[1] + det.bbox[3]) * 0.5;
           const predDist = Math.hypot(cx - predCx, cy - predCy);
@@ -716,8 +721,6 @@
           const dist = Math.min(predDist, rawDist);
           const iou = Math.max(computeIoU(tr.bbox, det.bbox), computeIoU(predBbox, det.bbox));
           if (iou >= 0.05 || dist <= this.maxDist) {
-            const detCls = normalizeClass(det.obj_class);
-            const detGroup = CLASS_META[detCls] ? CLASS_META[detCls].group : "vehicles";
             const classBonus = detGroup === trGroup ? (detCls === tr.obj_class ? 0.22 : 0.1) : -0.06;
             const score = iou * 2.4 + Math.max(0, this.maxDist - dist) * 3.2 + classBonus;
             pairs.push({ tid, di, score });

@@ -3727,6 +3727,52 @@ class TestCatalogEngineAndFeedCategories(unittest.TestCase):
 class TestHybridTrafficAndPeopleCounter(unittest.TestCase):
     """Focused tests for Hybrid Traffic & People Counter (tracker, SQLite windows, REST, Vercel Cloud Mode, UI)."""
 
+    def _run_browser_tracker(self, frames: list[list[dict]], motion: bool = False) -> list[list[dict]]:
+        """Feed detection frames to the real browser LineCrossingTracker in Node; return its tracks."""
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node is not installed")
+        script = """
+const fs = require("fs");
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+const hook = "  window.CamGuardAnalytics = {";
+const src = fs.readFileSync(input.path, "utf8");
+if (!src.includes(hook)) throw new Error("export hook not found");
+const window = {};
+const document = { readyState: "loading", addEventListener() {} };
+new Function("window", "document", src.replace(hook, "  window.Tracker = LineCrossingTracker;\\n" + hook))(window, document);
+const tracker = new window.Tracker({});
+const out = input.frames.map((dets, i) => tracker.update(dets, i * 0.2, input.motion).activeTracks);
+console.log(JSON.stringify(out));
+"""
+        payload = {
+            "path": str(CAM_DASHBOARD_DIR / "static" / "traffic_counter.js"),
+            "frames": frames,
+            "motion": motion,
+        }
+        res = subprocess.run(
+            [node_bin, "-e", script], input=json.dumps(payload), capture_output=True, text=True, timeout=30
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return json.loads(res.stdout)
+
+    def test_browser_tracker_never_labels_a_car_as_person(self) -> None:
+        person = {"obj_class": "person", "confidence": 0.6, "bbox": [0.30, 0.50, 0.34, 0.62], "fromModel": True}
+        car = {"obj_class": "car", "confidence": 0.83, "bbox": [0.28, 0.50, 0.44, 0.64], "fromModel": True}
+
+        # A pedestrian is hidden by a passing car: the car needs its own track
+        frames = self._run_browser_tracker([[person], [person], [person], [car]])
+        by_class = {tr["obj_class"]: tr for tr in frames[-1]}
+        self.assertEqual(by_class["car"]["bbox"], car["bbox"])
+        self.assertEqual(by_class["person"]["bbox"], person["bbox"])
+        self.assertNotEqual(by_class["car"]["id"], by_class["person"]["id"])
+
+        # The reverse must hold too, and the person keeps the same ID when visible again
+        frames = self._run_browser_tracker([[car], [car], [person]])
+        self.assertEqual({tr["obj_class"] for tr in frames[-1]}, {"car", "person"})
+        frames = self._run_browser_tracker([[person], [person], [car], [person, car]])
+        self.assertEqual([tr["id"] for tr in frames[-1] if tr["obj_class"] == "person"], [1])
+
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
         self.tmp_root = Path(self._tmpdir.name)
